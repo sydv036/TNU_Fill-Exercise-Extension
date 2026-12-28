@@ -27,7 +27,7 @@ export function resumeWithSelection(run: RunSession, selected: AppSettings, epoc
   const retainedExecution = activeExecution && (retainPendingExecution || retainCompletedWebResponse)
     ? { ...activeExecution, executionEpoch: epoch } : undefined;
   return {
-    ...run, executionEpoch: epoch, activeExecution: retainedExecution, provider: selected.provider,
+    ...run, executionEpoch: epoch, activeExecution: retainedExecution, webRetryProgress: undefined, provider: selected.provider,
     startAnchorPage: run.mode === "from_current" && run.startAnchorUsed && run.startAnchorPage === undefined ? run.page : run.startAnchorPage,
     startAnchorIndex: run.mode === "from_current" && run.startAnchorUsed && run.startAnchorIndex === undefined ? Math.max(0, run.currentQuestion - 1) : run.startAnchorIndex,
     settingsSnapshot: { ...prior, apiPrompt: prior.apiPrompt ?? selected.apiPrompt, timeoutMs: selected.timeoutMs, webTimeoutMs: selected.webTimeoutMs, maxRequests: selected.maxRequests, maxTokens: selected.maxTokens, maxCostUsd: selected.maxCostUsd, modelPrices: selected.modelPrices, fallbackEnabled: selected.fallbackEnabled, fallbackOrder: selected.fallbackOrder, fallbackMax: selected.fallbackMax, openaiStructuredOutputs: selected.openaiStructuredOutputs, provider: selected.provider, model: selected.model, customModel: selected.customModel, openaiModel: selected.openaiModel, anthropicModel: selected.anthropicModel, selectionRevision: selected.selectionRevision },

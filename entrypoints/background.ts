@@ -1,5 +1,6 @@
 import { answerKnowledgeWithGemini, answerWithGemini, listGeminiModels } from "../src/gemini";
 import { DEFAULT_SETTINGS } from "../src/defaults";
+import { effectiveScormRate, effectiveScormTimelineRate, normalizeScormSettings } from "../src/scorm-accelerator";
 import { answerWithExternalApi, listExternalModels } from "../src/auto-provider";
 import type { ExternalApiProvider } from "../src/auto-provider";
 import { buildManualPrompt, parseManualResponse } from "../src/manual-ai";
@@ -13,20 +14,20 @@ import { canChangeSelection, isCurrentExecution, resumeWithSelection, selectedMo
 import { recordManualReply, shouldStartManualChat } from "../src/conversation";
 import { findMemoryDecision, quizKey, selectedMemoryEvidence } from "../src/answer-memory";
 import { citationFromChunk, searchKnowledge, searchSelectedKnowledge } from "../src/knowledge";
-import { isAttemptForTarget, isReviewForTarget, isSupportedQuizTarget } from "../src/quiz-navigation";
+import { isAttemptForTarget, isReviewForTarget, isSupportedQuizTarget, quizModuleId } from "../src/quiz-navigation";
 import { practiceBatchReviewStep } from "../src/run-policy";
-import { practiceBatchIssue } from "../src/practice-batch";
+import { groupPracticeTargets, practiceBatchIssue, practiceBatchNextCourseContext } from "../src/practice-batch";
 import { practiceReviewTransition, resetRunForPracticeAttempt } from "../src/practice-automation";
 import { confirmVerificationChoice, reconcileIndependentCheck } from "../src/verification";
 import { inferUniqueWebTabBinding, isWebProvider, shouldInvalidateBindingForAiUrl, summarizeBrowserTabs, validateStoredBinding, validateWebTabBinding, webAutomationPolicy } from "../src/web-tabs";
-import { buildWebRequestPrompt, ConfirmedWebCancellationError, createVerifiedConversation, executeWebRequest, parseWebAnswer, UnknownWebOutcomeError } from "../src/web-adapter";
+import { beforeWebDispatch, buildWebRequestPrompt, classifyWebFailure, ConfirmedWebCancellationError, createVerifiedConversation, executeWebRequest, isRecoveredWebResponse, parseWebAnswer, planWebRetry, RequestNotDispatchedError, UnknownWebOutcomeError, waitForWebRetry, withWebDeadline } from "../src/web-adapter";
 import { FixtureTabWebAdapter } from "../src/web-fixture-adapter";
 import { LiveTabWebAdapter } from "../src/live-web-adapter";
 import {
   appendLog, clearAllData, clearAnswerMemory, clearCredentialChangeLease, clearKnowledgeIndex, clearProviderCapabilities, clearWebTabBinding, getAnswerMemory, getApiKey, getCredentialChangeLease, getKnowledgeIndex, getRun, getSettings, getState, getWebTabBinding,
   markReviewCaptured, mutateRun, saveAnswerMemory, saveCourseIndex, saveCredentialChangeLease, saveKnowledgeIndex, saveQueue, saveRun, saveSettings, saveWebTabBinding, secureLocalStorage, updateRun, wasReviewCaptured, getProviderKey, getModelCapabilities, recordModelCapability, supportsVerifiedTask, saveScormStatus
 } from "../src/storage";
-import type { ApiProviderId, AppSettings, CourseIndex, KnowledgeChunk, KnowledgeExtractionResult, KnowledgeIndex, KnowledgeSearchResponse, QuestionSnapshot, RuntimeMessage, RuntimeResponse, RunSession } from "../src/types";
+import type { ApiProviderId, AppSettings, PracticeBatchCourseContext, CourseIndex, KnowledgeChunk, KnowledgeExtractionResult, KnowledgeIndex, KnowledgeSearchResponse, QuestionSnapshot, RuntimeMessage, RuntimeResponse, RunSession } from "../src/types";
 
 const activeRequests = new Map<string, AbortController>();
 const manualSubmissions = new Set<string>();
@@ -38,7 +39,7 @@ function isExtensionPage(sender: Browser.runtime.MessageSender): boolean {
   return sender.id === browser.runtime.id && typeof sender.url === "string" && sender.url.startsWith(extensionRoot);
 }
 
-const CONTENT_MESSAGE_TYPES = new Set<RuntimeMessage["type"]>(["GET_STATE", "ANSWER_QUESTION", "UPDATE_RUN", "SAVE_REVIEW_ANSWERS", "NOTIFY", "CONTENT_READY", "SCORM_STATUS_UPDATE"]);
+const CONTENT_MESSAGE_TYPES = new Set<RuntimeMessage["type"]>(["GET_STATE", "ANSWER_QUESTION", "UPDATE_RUN", "SAVE_REVIEW_ANSWERS", "SKIP_COMPLETED_PRACTICE", "NOTIFY", "CONTENT_READY", "SCORM_STATUS_UPDATE"]);
 const EXTENSION_ONLY_TYPES = new Set<RuntimeMessage["type"]>([
   "SAVE_SETTINGS", "SWITCH_PROVIDER", "SELECT_GEMINI_MODEL", "BEGIN_CREDENTIAL_CHANGE", "COMPLETE_CREDENTIAL_CHANGE", "CANCEL_CREDENTIAL_CHANGE",
   "LIST_PROVIDER_MODELS", "SELECT_PROVIDER_MODEL", "TEST_API_CAPABILITY", "LIST_MODELS", "VALIDATE_API_KEY", "SCAN_COURSES", "SAVE_QUEUE",
@@ -58,6 +59,154 @@ function runUsesWeb(run: RunSession): boolean {
   return provider ? isWebProvider(provider) : false;
 }
 
+async function requestWebAnswer(params: {
+  run: RunSession; execution: NonNullable<RunSession["activeExecution"]>;
+  settings: AppSettings; question: QuestionSnapshot; knowledgeChunks: KnowledgeChunk[]; cacheEvidence: string[];
+  independent: boolean; controller: AbortController;
+}) {
+  const { run, execution, settings, question, knowledgeChunks, cacheEvidence, independent, controller } = params;
+  const epoch = execution.executionEpoch;
+  const currentExecution = (current: RunSession | undefined) => isCurrentExecution(current, run.id, epoch)
+    && current?.activeExecution?.requestId === execution.requestId
+    && (!independent || (current.status === "awaiting_user" && current.pendingDecision?.question.id === question.id));
+  const active = () => {
+    if (controller.signal.aborted) throw new DOMException("AI request cancelled.", "AbortError");
+  };
+  let rotatedConversation = false;
+  let needsNewConversation = independent || Boolean(run.webNewChatRequired) || shouldStartManualChat(run.webCompletedCount ?? 0, settings.manualRotationEvery, false);
+  let webRetry = 0;
+  let attemptRequestId = execution.requestId;
+  const label = independent ? "kiểm tra độc lập" : "trả lời";
+  const resetAfterError = async (error: unknown) => {
+    if (error instanceof UnknownWebOutcomeError) {
+      await mutateRun(current => current?.id === run.id && current.activeExecution?.requestId === execution.requestId
+        ? { ...current, webUnknownRequestId: execution.requestId, activeExecution: { ...current.activeExecution, status: "unknown" }, status: "paused", message: "AI Web chưa xác định kết quả; kiểm tra tab AI trước khi tiếp tục. Không gửi trùng request." }
+        : undefined);
+    } else if (error instanceof ConfirmedWebCancellationError) {
+      await mutateRun(current => current?.id === run.id && current.activeExecution?.requestId === execution.requestId
+        ? { ...current, webUnknownRequestId: undefined, activeExecution: undefined, status: "paused", message: error.message } : undefined);
+    } else {
+      await mutateRun(current => currentExecution(current)
+        ? { ...current!, activeExecution: undefined, webUnknownRequestId: undefined, status: independent ? "awaiting_user" : "paused",
+          message: `${question.number}: ${error instanceof Error ? error.message : "AI Web error"} Retry ${webRetry}.` }
+        : undefined);
+    }
+  };
+  // Keep an active Web request alive during long generation/recovery waits even with the side panel closed.
+  const heartbeat = setInterval(() => { void getRun().catch(() => undefined); }, 15_000);
+  try {
+    if (!isWebProvider(execution.providerId)) throw new Error("Expected Web AI provider.");
+    let web: Awaited<ReturnType<typeof getRunnableWebAdapter>> | undefined;
+    let conversationIdentity = "";
+    let previousCount = 0;
+    while (true) {
+      active();
+      await ensureExecution(run.id, epoch);
+      try {
+        if (!web) {
+          const candidate = await getRunnableWebAdapter(execution.providerId, run.tnuTabId, true);
+          if (run.aiTabId !== candidate.binding.aiTabId || run.aiWindowId !== candidate.binding.aiWindowId || Boolean(run.webFixture) !== Boolean(candidate.binding.fixture)) throw new Error("AI tab changed; bind it again before continuing.");
+          web = candidate;
+          conversationIdentity = web.conversationIdentity;
+          previousCount = run.conversationIdentity === conversationIdentity ? run.webCompletedCount ?? 0 : 0;
+        }
+        const adapter = web.adapter;
+        if (needsNewConversation) {
+          const status = await beforeWebDispatch(() => withWebDeadline(adapter.checkReady(), 10_000, "AI Web status timeout."));
+          if (status.state !== "ready" || !status.canAutomate) {
+            const failure = status.state === "blocked" ? classifyWebFailure(status.message) : undefined;
+            // A finished provider error can be cleared by a fresh chat; rate limits cannot.
+            if (failure?.kind !== "provider_error") throw failure ?? (["not_verified", "unsupported"].includes(status.state) ? new RequestNotDispatchedError(status.message) : new Error(status.message));
+          }
+          conversationIdentity = await beforeWebDispatch(() => createVerifiedConversation(adapter));
+          rotatedConversation = true;
+          needsNewConversation = false;
+        }
+        const synchronized = await mutateRun(current => currentExecution(current) && current?.activeExecution?.status === "waiting"
+          ? { ...current, conversationIdentity, webNewChatRequired: false, webCompletedCount: rotatedConversation ? 0 : previousCount,
+            message: `${question.number}: chuẩn bị ${label} bằng AI Web.` } : undefined);
+        if (!synchronized) throw new Error("Run stopped before AI Web dispatch.");
+        const request = {
+          sessionId: run.sessionId ?? run.id, requestId: attemptRequestId, executionEpoch: epoch, questionId: question.id,
+          providerId: web.binding.providerId, conversationIdentity,
+          prompt: buildWebRequestPrompt(independent ? "Giải lại độc lập từ đầu. Không dựa vào đáp án hoặc suy luận trước đó." : settings.manualPrompt,
+            question, knowledgeChunks, attemptRequestId, independent ? [] : cacheEvidence),
+          question, timeoutMs: settings.webTimeoutMs,
+          onDispatch: async () => {
+            const updated = await mutateRun(current => currentExecution(current) && current?.activeExecution?.status === "waiting"
+              ? { ...current, activeExecution: { ...current.activeExecution, status: "dispatching" }, message: `${question.number}: đang gửi lượt ${label} tới AI Web${webRetry ? ` (retry ${webRetry})` : ""}...` } : undefined);
+            if (!updated) throw new Error("Run stopped before AI Web dispatch.");
+          },
+          onInFlight: async () => {
+            const updated = await mutateRun(current => currentExecution(current) && current?.activeExecution?.status === "dispatching"
+              ? { ...current, activeExecution: { ...current.activeExecution, status: "in_flight" }, message: `${question.number}: AI Web đang phản hồi lượt ${label}${webRetry ? ` (retry ${webRetry})` : ""}...` } : undefined);
+            if (!updated) throw new Error("Run stopped after AI Web dispatch.");
+          }
+        };
+        let response;
+        try {
+          response = await executeWebRequest(web.adapter, request, controller.signal);
+        } catch (error) {
+          if (!(error instanceof UnknownWebOutcomeError) || controller.signal.aborted) throw error;
+          await mutateRun(current => currentExecution(current) ? { ...current!, message: `${question.number}: đang đối soát phản hồi AI Web cũ...` } : undefined);
+          const recovered = web.adapter.recoverResponse
+            ? await withWebDeadline(web.adapter.recoverResponse(request, 15_000), 17_000, "AI Web recovery timeout.").catch(() => undefined) : undefined;
+          if (!isRecoveredWebResponse(recovered, request)) throw error;
+          response = recovered;
+        }
+        active();
+        const parsed = parseWebAnswer(response.content, question, attemptRequestId, settings.confidenceThreshold);
+        if (!currentExecution(await getRun())) throw new Error("Run stopped; stale AI Web response.");
+        return { parsed, conversationIdentity, webCompletedCount: rotatedConversation ? 1 : previousCount + 1, webRetry };
+      } catch (error) {
+        const retry = !controller.signal.aborted ? planWebRetry(error, webRetry) : undefined;
+        if (!retry) throw error;
+        webRetry += 1;
+        const retryAt = Date.now() + retry.delayMs;
+        const retryReady = await mutateRun(current => currentExecution(current) && current?.activeExecution
+          ? { ...current, activeExecution: { ...current.activeExecution, status: "waiting" }, webUnknownRequestId: undefined,
+            webRetryProgress: { requestId: execution.requestId, executionEpoch: epoch, attempt: webRetry, retryAt, reason: retry.reason },
+            message: `${question.number}: ${retry.reason} Thử lại ${webRetry} sau ${Math.ceil(retry.delayMs / 1000)} giây${retry.newConversation ? " (chat mới)" : " (chờ giới hạn)"}.` } : undefined);
+        if (!retryReady) throw new Error("Run stopped before AI Web retry.");
+        await appendLog("warning", `AI Web ${label} retry ${webRetry}: ${retry.reason}`);
+        // Check the execution and refresh the countdown in slices during long cooldowns.
+        while (Date.now() < retryAt) {
+          await waitForWebRetry(Math.min(15_000, retryAt - Date.now()), controller.signal);
+          active();
+          await ensureExecution(run.id, epoch);
+          const remaining = retryAt - Date.now();
+          if (remaining > 0) {
+            const waiting = await mutateRun(current => currentExecution(current)
+              ? { ...current!, message: `${question.number}: ${retry.reason} Thử lại lần ${webRetry} sau ${Math.ceil(remaining / 1000)} giây.` } : undefined);
+            if (!waiting) throw new Error("Run stopped during AI Web retry.");
+          }
+        }
+        needsNewConversation ||= retry.newConversation;
+        attemptRequestId = crypto.randomUUID();
+      }
+    }
+  } catch (error) {
+    await resetAfterError(error);
+    throw error;
+  } finally { clearInterval(heartbeat); }
+}
+
+function advancePracticeBatch(run: RunSession, target: RunSession["target"], nextIndex: number, message: string, automation?: RunSession["practiceAutomation"]): RunSession {
+  if (!run.practiceBatch) throw new Error("Practice batch is missing.");
+  const { courseContexts, context } = practiceBatchNextCourseContext(run, target);
+  const changedCourse = run.target.courseId !== target.courseId;
+  return {
+    ...resetRunForPracticeAttempt({
+      ...run, target, memorySourceQuizKey: context.memorySourceQuizKeys[0] ?? null,
+      memorySourceQuizKeys: context.memorySourceQuizKeys, knowledgeMaterialIds: context.knowledgeMaterialIds
+    }, automation),
+    practiceBatch: { ...run.practiceBatch, currentIndex: nextIndex, courseContexts },
+    manualConversationCount: 0, manualNewChatRequired: true,
+    webNewChatRequired: changedCourse || run.webNewChatRequired,
+    error: undefined, message
+  };
+}
+
 function sameQuestionSnapshot(left: QuestionSnapshot, right: QuestionSnapshot): boolean {
   return left.id === right.id && left.type === right.type && left.prompt === right.prompt
     && left.options.length === right.options.length
@@ -66,7 +215,7 @@ function sameQuestionSnapshot(left: QuestionSnapshot, right: QuestionSnapshot): 
     && left.images.every((image, index) => image.mimeType === right.images[index]?.mimeType && image.data === right.images[index]?.data);
 }
 
-async function getRunnableWebAdapter(provider: import("../src/types").WebProviderId, expectedTnuTabId?: number) {
+async function getRunnableWebAdapter(provider: import("../src/types").WebProviderId, expectedTnuTabId?: number, allowRetryableBlock = false) {
   const tabs = await getBrowserTabSummaries();
   let binding = await getWebTabBinding();
   const status = binding ? validateStoredBinding(tabs, binding) : { valid: false };
@@ -86,11 +235,11 @@ async function getRunnableWebAdapter(provider: import("../src/types").WebProvide
     ? new FixtureTabWebAdapter(resolvedBinding.aiTabId, provider)
     : new LiveTabWebAdapter(resolvedBinding.aiTabId, provider);
   if (!await adapter.detect()) throw new Error("Tab AI đã bind không còn tồn tại hoặc đã đổi provider.");
-  const providerStatus = await adapter.checkReady();
-  if (providerStatus.state !== "ready" || !providerStatus.canAutomate) throw new Error(`${providerStatus.state.toUpperCase()}: ${providerStatus.message}`);
+  const providerStatus = allowRetryableBlock ? await beforeWebDispatch(() => withWebDeadline(adapter.checkReady(), 10_000, "AI Web status timeout.")) : await adapter.checkReady();
+  if ((providerStatus.state !== "ready" || !providerStatus.canAutomate) && !(allowRetryableBlock && (["not_verified", "unsupported"].includes(providerStatus.state) || providerStatus.state === "blocked" && ["temporary_rate_limit", "provider_error"].includes(classifyWebFailure(providerStatus.message)?.kind ?? "")))) throw new Error(`${providerStatus.state.toUpperCase()}: ${providerStatus.message}`);
   const [tnuTab, aiTab] = await Promise.all([browser.tabs.get(resolvedBinding.tnuTabId), browser.tabs.get(resolvedBinding.aiTabId)]);
   if (tnuTab.windowId !== resolvedBinding.tnuWindowId || aiTab.windowId !== resolvedBinding.aiWindowId) throw new Error("Một tab đã chuyển cửa sổ; hãy bind lại trước khi chạy.");
-  return { binding: resolvedBinding, adapter, conversationIdentity: await adapter.conversationIdentity() };
+  return { binding: resolvedBinding, adapter, providerStatus, conversationIdentity: allowRetryableBlock ? await beforeWebDispatch(() => withWebDeadline(adapter.conversationIdentity(), 10_000, "AI Web conversation status timeout.")) : await adapter.conversationIdentity() };
 }
 
 async function getBrowserTabSummaries() {
@@ -292,7 +441,7 @@ async function reserveAnswer(run: RunSession, questionId: string, epoch: string,
     if (!isCurrentExecution(current, run.id, epoch) || !current || current.processedQuestionIds.includes(questionId)) return undefined;
     const previous = current.activeExecution;
     if (previous?.executionEpoch === epoch && (previous.status === "waiting" || previous.questionId === questionId)) return undefined;
-    return { ...current, activeExecution: execution };
+    return { ...current, activeExecution: execution, webRetryProgress: undefined };
   });
   if (!reserved) throw new Error("Câu hỏi đã được xử lý hoặc đang có yêu cầu AI khác trong phiên.");
   return execution;
@@ -530,7 +679,7 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
   if (await getCredentialChangeLease() && ["SWITCH_PROVIDER", "SELECT_GEMINI_MODEL", "LIST_PROVIDER_MODELS", "SELECT_PROVIDER_MODEL", "TEST_API_CAPABILITY", "LIST_MODELS", "VALIDATE_API_KEY", "START_RUN", "RESUME_RUN"].includes(message.type)) {
     throw new Error("Đang thay API key; hãy hoàn tất thao tác đó trước khi gọi hoặc kiểm tra API.");
   }
-  if (fromTnuContent && ["ANSWER_QUESTION", "UPDATE_RUN"].includes(message.type)) {
+  if (fromTnuContent && ["ANSWER_QUESTION", "UPDATE_RUN", "SKIP_COMPLETED_PRACTICE"].includes(message.type)) {
     const run = await getRun();
     if (!run?.tnuTabId || sender.tab?.id !== run.tnuTabId) {
       throw new Error("Thông điệp không đến từ tab TNU của phiên hiện tại.");
@@ -590,19 +739,13 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
     }
     case "SCORM_CONTROL": {
       const current = await getSettings();
-      const rates = [1, 1.5, 2, 3, 4, 6, 8];
-      const scorm = {
-        scormEnabled: message.settings.scormEnabled === true,
-        scormPlaybackRate: rates.includes(message.settings.scormPlaybackRate) ? message.settings.scormPlaybackRate : 1,
-        scormAutoNext: message.settings.scormAutoNext !== false,
-        scormNextDelayMs: Number.isFinite(message.settings.scormNextDelayMs) ? Math.max(0, Math.min(10_000, message.settings.scormNextDelayMs)) : 750,
-        scormPauseOnInteraction: message.settings.scormPauseOnInteraction !== false
-      };
+      const scorm = normalizeScormSettings(message.settings);
       await saveSettings({ ...current, ...scorm });
       const tabs = await browser.tabs.query({ url: "https://tnu.aum.edu.vn/mod/scorm/player.php*" });
-      await Promise.all(tabs.flatMap((tab) => tab.id === undefined ? [] : [browser.tabs.sendMessage(tab.id, { type: "SCORM_APPLY_SETTINGS", settings: scorm } satisfies RuntimeMessage).catch(() => undefined)]));
-      await appendLog(scorm.scormEnabled ? "success" : "info", scorm.scormEnabled ? `Đã bật tăng tốc bài giảng ${scorm.scormPlaybackRate}×${scorm.scormAutoNext ? " và tự chuyển slide" : ""}.` : "Đã tắt tăng tốc bài giảng điện tử.");
-      return { ok: true, data: scorm };
+      const responses = await Promise.all(tabs.flatMap((tab) => tab.id === undefined ? [] : [browser.tabs.sendMessage(tab.id, { type: "SCORM_APPLY_SETTINGS", settings: scorm } satisfies RuntimeMessage).catch(() => undefined)]));
+      const frameAcknowledged = responses.some((response) => response?.ok === true);
+      await appendLog(!scorm.scormEnabled || !frameAcknowledged ? "info" : "success", scorm.scormEnabled ? frameAcknowledged ? `Đã gửi cấu hình timeline ${effectiveScormTimelineRate(scorm.scormPlaybackRate)}× / media ${effectiveScormRate(scorm.scormPlaybackRate)}× tới bài giảng.` : "Đã lưu cấu hình; đang chờ bài giảng kết nối." : "Đã tắt tăng tốc bài giảng điện tử.");
+      return { ok: true, data: { ...scorm, frameAcknowledged } };
     }
     case "SAVE_SETTINGS": {
       const selected = await getSettings();
@@ -620,7 +763,6 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
               collectCacheWhenFull: savedSettings.practiceCollectCacheWhenFull,
               maxAttempts: savedSettings.practiceMaxAttempts,
               attemptNumber: currentAutomation?.attemptNumber ?? 1,
-              webRetryCount: savedSettings.webAutoRetryCount,
               scoreHistory: currentAutomation?.scoreHistory ?? [],
               submitPhase: currentAutomation?.submitPhase ?? "idle" as const
             }
@@ -758,7 +900,7 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
       if (message.dryRunLimit !== undefined && (!Number.isInteger(message.dryRunLimit) || message.dryRunLimit < 1 || message.dryRunLimit > 20 || batchTargets || message.mode !== "from_current")) throw new Error("Chạy thử chỉ hỗ trợ 1–20 câu trên trang làm bài hiện tại; hãy chọn Từ câu hiện tại.");
       const batchIssue = batchTargets ? practiceBatchIssue(batchTargets) : undefined;
       if (batchIssue) throw new Error(batchIssue);
-      if (batchTargets && (message.mode !== "from_start" || batchTargets[0]?.id !== message.target.id || new Set(batchTargets.map((target) => target.id)).size !== batchTargets.length)) {
+      if (batchTargets && (message.mode !== "from_start" || batchTargets[0]?.id !== message.target.id || batchTargets[0]?.courseId !== message.target.courseId || batchTargets[0]?.url !== message.target.url)) {
         throw new Error("Chuỗi luyện tập không hợp lệ. Hãy chọn lại danh sách bài.");
       }
       const requestedMaterialIds = [...new Set(message.knowledgeMaterialIds)];
@@ -767,10 +909,26 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
         const indexedIds = new Set(knowledgeIndex?.chunks.map((chunk) => chunk.materialId) ?? []);
         if (requestedMaterialIds.some((id) => !indexedIds.has(id))) throw new Error("Có tài liệu đã chọn chưa được lập chỉ mục. Hãy cập nhật kho tài liệu rồi thử lại.");
       }
+      // Snapshot each course's sources at the start. The first course uses the explicit selection;
+      // other courses use only exact quiz caches and their own indexed materials if enabled.
+      const courseContexts: PracticeBatchCourseContext[] = [];
+      if (batchTargets) {
+        const memory = await getAnswerMemory();
+        for (const group of groupPracticeTargets(batchTargets)) {
+          if (group.courseId === message.target.courseId) {
+            courseContexts.push({ courseId: group.courseId, memorySourceQuizKeys: requestedMemoryKeys, knowledgeMaterialIds: requestedMaterialIds });
+            continue;
+          }
+          const quizKeys = new Set(group.targets.map(quizKey));
+          const memoryKeys = [...new Set(memory.filter(entry => entry.courseId === group.courseId && quizKeys.has(entry.quizKey)).map(entry => entry.quizKey))];
+          const index = settingsSnapshot.useCourseKnowledgeForAnswers ? await getKnowledgeIndex(group.courseId) : undefined;
+          courseContexts.push({ courseId: group.courseId, memorySourceQuizKeys: memoryKeys, knowledgeMaterialIds: [...new Set(index?.chunks.map(chunk => chunk.materialId) ?? [])] });
+        }
+      }
       const now = new Date().toISOString();
       const isPracticeBatch = Boolean(batchTargets);
       const practiceAutomation = settingsSnapshot.practiceFullScoreEnabled && message.target.assessmentKind === "practice" && !message.dryRunLimit
-        ? { enabled: true as const, autoSubmit: settingsSnapshot.practiceAutoSubmit, collectCacheWhenFull: settingsSnapshot.practiceCollectCacheWhenFull, maxAttempts: settingsSnapshot.practiceMaxAttempts, attemptNumber: 1, webRetryCount: settingsSnapshot.webAutoRetryCount, scoreHistory: [], submitPhase: "idle" as const }
+        ? { enabled: true as const, autoSubmit: settingsSnapshot.practiceAutoSubmit, collectCacheWhenFull: settingsSnapshot.practiceCollectCacheWhenFull, maxAttempts: settingsSnapshot.practiceMaxAttempts, attemptNumber: 1, scoreHistory: [], submitPhase: "idle" as const }
         : undefined;
       const run: RunSession = {
         id: crypto.randomUUID(), sessionId: crypto.randomUUID(), executionEpoch: crypto.randomUUID(), tnuTabId: tab.id, tnuWindowId: tab.windowId, aiTabId: webExecution?.binding.aiTabId, aiWindowId: webExecution?.binding.aiWindowId, conversationIdentity: initialConversationIdentity, webFixture: webExecution?.binding.fixture, webCompletedCount: 0, provider: settingsSnapshot.provider, settingsSnapshot, manualConversationCount: 0, manualNewChatRequired: true, dryRunLimit: message.dryRunLimit, dryRunCount: 0, target: message.target, mode: message.mode, status: "preparing",
@@ -779,7 +937,7 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
         memorySourceQuizKeys: requestedMemoryKeys,
         reviewEveryAnswer: isPracticeBatch ? false : message.target.assessmentKind !== "practice" || message.reviewEveryAnswer,
         knowledgeMaterialIds: requestedMaterialIds,
-        practiceBatch: batchTargets ? { targets: batchTargets, currentIndex: 0 } : undefined,
+        practiceBatch: batchTargets ? { targets: batchTargets, currentIndex: 0, courseContexts } : undefined,
         practiceAutomation,
         message: requestedMemoryKeys.length ? "Đang mở bài với các phần đáp án đã chọn..." : "Đang mở bài; câu chưa biết sẽ dùng AI đã chọn..."
       };
@@ -795,6 +953,7 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
         ...run,
         executionEpoch: crypto.randomUUID(),
         status: "paused",
+        webRetryProgress: undefined,
         webUnknownRequestId: runUsesWeb(run) && ["dispatching", "in_flight"].includes(run.activeExecution?.status ?? "")
           ? run.activeExecution?.requestId
           : run.webUnknownRequestId,
@@ -905,7 +1064,7 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
     case "VERIFY_QUESTION": {
       const run = await getRun();
       const pending = run?.pendingDecision;
-      if (!run || run.status !== "awaiting_user" || !run.executionEpoch || !pending) throw new Error("Không có câu hỏi đang chờ để kiểm tra lại.");
+      if (!run || run.status !== "awaiting_user" || !run.executionEpoch || !pending || run.webUnknownRequestId) throw new Error("Không có câu hỏi đang chờ để kiểm tra lại.");
       const guard = { runId: run.id, executionEpoch: run.executionEpoch, requireActive: true };
       const previousPrimaryIds = pending.decision.verification?.primaryOptionIds ?? pending.decision.selectedOptionIds;
       if (!previousPrimaryIds.length) throw new Error("Câu này chưa có đáp án ban đầu để kiểm tra kép.");
@@ -929,56 +1088,22 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
         const providerId = run.provider ?? settings.provider;
         const verificationId = crypto.randomUUID();
         const verificationExecution: NonNullable<RunSession["activeExecution"]> = { requestId: verificationId, executionEpoch: run.executionEpoch, questionId: pending.question.id, providerId, modelId: selectedProviderModel(settings, providerId), status: "waiting" };
-        const reserved = await mutateRun((current) => current?.id === run.id && current.executionEpoch === run.executionEpoch && current.status === "awaiting_user" && current.pendingDecision?.question.id === pending.question.id && JSON.stringify(current.pendingDecision.decision) === JSON.stringify(pending.decision) && !(current.activeExecution?.executionEpoch === run.executionEpoch && current.activeExecution?.status === "waiting") ? { ...current, activeExecution: verificationExecution } : undefined);
+        const reserved = await mutateRun((current) => current?.id === run.id && current.executionEpoch === run.executionEpoch && current.status === "awaiting_user" && current.pendingDecision?.question.id === pending.question.id && JSON.stringify(current.pendingDecision.decision) === JSON.stringify(pending.decision) && !(current.activeExecution?.executionEpoch === run.executionEpoch && current.activeExecution?.status === "waiting") ? { ...current, activeExecution: verificationExecution, webRetryProgress: undefined } : undefined);
         if (!reserved) throw new Error("Lượt kiểm tra đã thay đổi hoặc đang có yêu cầu khác.");
         if (isWebProvider(providerId)) {
-          const web = await getRunnableWebAdapter(providerId, run.tnuTabId);
-          if (Boolean(run.webFixture) !== Boolean(web.binding.fixture) || run.aiTabId !== web.binding.aiTabId || run.aiWindowId !== web.binding.aiWindowId) throw new Error("Tab AI Web đã đổi; hãy bind lại trước khi kiểm tra độc lập.");
-          const conversationIdentity = await createVerifiedConversation(web.adapter);
-          const request = {
-            sessionId: run.sessionId ?? run.id,
-            requestId: verificationId,
-            executionEpoch: run.executionEpoch,
-            questionId: pending.question.id,
-            providerId,
-            conversationIdentity,
-            prompt: buildWebRequestPrompt("Giải lại độc lập từ đầu. Không dựa vào đáp án hoặc suy luận trước đó.", pending.question, knowledgeChunks, verificationId),
-            question: pending.question,
-            timeoutMs: settings.webTimeoutMs,
-            onDispatch: async () => {
-              const updated = await mutateRun((current) => current?.id === run.id && current.executionEpoch === run.executionEpoch && current.status === "awaiting_user" && current.activeExecution?.requestId === verificationId && current.activeExecution.status === "waiting"
-                ? { ...current, activeExecution: { ...current.activeExecution, status: "dispatching" }, message: `${pending.question.number}: đang gửi lượt kiểm tra độc lập tới AI Web.` }
-                : undefined);
-              if (!updated) throw new Error("Lượt kiểm tra đã dừng trước khi gửi.");
-            },
-            onInFlight: async () => {
-              const updated = await mutateRun((current) => current?.id === run.id && current.executionEpoch === run.executionEpoch && current.status === "awaiting_user" && current.activeExecution?.requestId === verificationId && current.activeExecution.status === "dispatching"
-                ? { ...current, activeExecution: { ...current.activeExecution, status: "in_flight" }, message: `${pending.question.number}: AI Web đang hoàn tất lượt kiểm tra độc lập.` }
-                : undefined);
-              if (!updated) throw new Error("Lượt kiểm tra đã dừng sau khi gửi.");
-            }
-          };
-          try {
-            const response = await executeWebRequest(web.adapter, request, controller.signal);
-            const parsed = parseWebAnswer(response.content, pending.question, verificationId, settings.confidenceThreshold);
-            const verifier = { ...parsed, source: "manual" as const, needsHumanReview: parsed.needsHumanReview };
-            const decision = { ...reconcileIndependentCheck(primary, verifier, settings.confidenceThreshold), executionRequestId: verificationId };
-            const statusMessage = decision.verification?.status === "agreed"
-              ? `${pending.question.number}: kiểm tra kép đồng thuận, có thể áp dụng.`
-              : `${pending.question.number}: kiểm tra kép chưa an toàn, đã khóa áp dụng tự động.`;
-            const updated = await mutateRun((current) => current?.id === run.id && current.executionEpoch === run.executionEpoch && current.activeExecution?.requestId === verificationId && ["waiting", "dispatching", "in_flight"].includes(current.activeExecution.status) && current.status === "awaiting_user" && current.pendingDecision?.question.id === pending.question.id && JSON.stringify(current.pendingDecision.decision) === JSON.stringify(pending.decision)
-              ? { ...current, aiTabId: web.binding.aiTabId, aiWindowId: web.binding.aiWindowId, conversationIdentity, webCompletedCount: 0, activeExecution: { ...current.activeExecution, status: "completed" }, message: statusMessage, pendingDecision: { question: pending.question, decision } }
-              : undefined);
-            if (!updated) throw new Error("Phiên đã đổi; kết quả kiểm tra cũ bị bỏ qua.");
-            await sendToActiveTab({ type: "SHOW_VERIFICATION", executionEpoch: run.executionEpoch, questionId: pending.question.id, selectedOptionIds: decision.selectedOptionIds }).catch(() => undefined);
-            await appendLog(decision.verification?.status === "agreed" ? "success" : "warning", statusMessage);
-            return { ok: true, data: decision };
-          } catch (error) {
-            if (error instanceof UnknownWebOutcomeError) await mutateRun((current) => current?.id === run.id && current.activeExecution?.requestId === verificationId
-              ? { ...current, webUnknownRequestId: verificationId, activeExecution: { ...current.activeExecution, status: "unknown" }, message: "Lượt AI Web kiểm tra độc lập chưa xác định. Không gửi lại tự động." }
-              : undefined);
-            throw error;
-          }
+          const result = await requestWebAnswer({ run, execution: verificationExecution, settings, question: pending.question, knowledgeChunks, cacheEvidence: [], independent: true, controller });
+          const verifier = { ...result.parsed, source: "manual" as const, needsHumanReview: result.parsed.needsHumanReview };
+          const decision = { ...reconcileIndependentCheck(primary, verifier, settings.confidenceThreshold), executionRequestId: verificationId };
+          const statusMessage = decision.verification?.status === "agreed"
+            ? `${pending.question.number}: kiểm tra kép đồng thuận, có thể áp dụng.`
+            : `${pending.question.number}: kiểm tra kép chưa an toàn, đã khóa áp dụng tự động.`;
+          const updated = await mutateRun((current) => current?.id === run.id && current.executionEpoch === run.executionEpoch && current.activeExecution?.requestId === verificationId && ["waiting", "dispatching", "in_flight"].includes(current.activeExecution.status) && current.status === "awaiting_user" && current.pendingDecision?.question.id === pending.question.id && JSON.stringify(current.pendingDecision.decision) === JSON.stringify(pending.decision)
+            ? { ...current, conversationIdentity: result.conversationIdentity, webRetryProgress: undefined, webCompletedCount: result.webCompletedCount, webUnknownRequestId: undefined, activeExecution: { ...current.activeExecution, status: "completed" }, message: statusMessage, pendingDecision: { question: pending.question, decision } }
+            : undefined);
+          if (!updated) throw new Error("Phiên đã đổi; kết quả kiểm tra cũ bị bỏ qua.");
+          await sendToActiveTab({ type: "SHOW_VERIFICATION", executionEpoch: run.executionEpoch, questionId: pending.question.id, selectedOptionIds: decision.selectedOptionIds }).catch(() => undefined);
+          await appendLog(decision.verification?.status === "agreed" ? "success" : "warning", statusMessage);
+          return { ok: true, data: decision };
         }
         if (getProvider(run.provider ?? settings.provider).mode === "manual") {
           const manualRequestId = verificationId;
@@ -1150,100 +1275,12 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
           }
         }
         if (isWebProvider(execution.providerId)) {
-          const web = await getRunnableWebAdapter(execution.providerId, run.tnuTabId);
-          if (run.aiTabId !== web.binding.aiTabId || run.aiWindowId !== web.binding.aiWindowId || Boolean(run.webFixture) !== Boolean(web.binding.fixture)) throw new Error("AI tab đã đổi sau khi bắt đầu phiên. Hãy dừng và bind lại trước khi tiếp tục.");
-          let conversationIdentity = run.conversationIdentity;
-          if (!conversationIdentity || web.conversationIdentity !== conversationIdentity) {
-            // A blank ChatGPT/Gemini conversation can change its SPA URL between
-            // session creation and the first dispatch. No request has left the
-            // browser while the execution is still waiting, so it is safe to
-            // adopt the freshly verified identity instead of failing the run.
-            conversationIdentity = web.conversationIdentity;
-            const synchronized = await mutateRun((current) => isCurrentExecution(current, run.id, message.executionEpoch)
-              && current?.activeExecution?.requestId === execution.requestId
-              && current.activeExecution.status === "waiting"
-              ? { ...current, conversationIdentity, message: "Đã đồng bộ cuộc trò chuyện AI trước khi gửi." }
-              : undefined);
-            if (!synchronized) throw new Error("Conversation AI thay đổi khi request đang chạy; câu hỏi chưa được gửi.");
-          }
-          const previousCount = run.webCompletedCount ?? 0;
-          const startNewConversation = shouldStartManualChat(previousCount, settings.manualRotationEvery, false);
-          if (startNewConversation) {
-            conversationIdentity = await createVerifiedConversation(web.adapter);
-            const rotated = await mutateRun((current) => isCurrentExecution(current, run.id, message.executionEpoch) && current?.activeExecution?.requestId === execution.requestId
-              ? { ...current, conversationIdentity, webCompletedCount: 0, message: "Đã xác minh cuộc trò chuyện AI mới." }
-              : undefined);
-            if (!rotated) throw new Error("Phiên đã đổi khi tạo cuộc trò chuyện mới.");
-          }
-          let webRetry = 0;
-          const maxWebRetries = run.practiceAutomation?.enabled ? run.practiceAutomation.webRetryCount : 0;
-          while (true) {
-            const request = {
-              sessionId: run.sessionId ?? run.id,
-              requestId: execution.requestId,
-              executionEpoch: message.executionEpoch,
-              questionId: message.question.id,
-              providerId: execution.providerId,
-              conversationIdentity,
-              prompt: buildWebRequestPrompt(settings.manualPrompt, message.question, knowledgeChunks, execution.requestId, cacheEvidence),
-              question: message.question,
-              timeoutMs: settings.webTimeoutMs,
-              onDispatch: async () => {
-                const updated = await mutateRun((current) => isCurrentExecution(current, run.id, message.executionEpoch) && current?.activeExecution?.requestId === execution.requestId && current.activeExecution.status === "waiting"
-                  ? { ...current, activeExecution: { ...current.activeExecution, status: "dispatching" }, message: `${message.question.number}: đang gửi nội dung tới ${web.binding.fixture ? "local AI fixture" : "tab AI Web"}${webRetry ? ` (retry ${webRetry}/${maxWebRetries})` : ""}...` }
-                  : undefined);
-                if (!updated) throw new Error("Phiên đã dừng trước khi gửi request.");
-              },
-              onInFlight: async () => {
-                const updated = await mutateRun((current) => isCurrentExecution(current, run.id, message.executionEpoch) && current?.activeExecution?.requestId === execution.requestId && current.activeExecution.status === "dispatching"
-                  ? { ...current, activeExecution: { ...current.activeExecution, status: "in_flight" }, message: `${message.question.number}: ${web.binding.fixture ? "local AI fixture" : "AI Web"} đang trả lời...` }
-                  : undefined);
-                if (!updated) throw new Error("Phiên đã dừng sau khi gửi request.");
-              }
-            };
-            try {
-              let response;
-              try {
-                response = await executeWebRequest(web.adapter, request, controller.signal);
-              } catch (error) {
-                if (!(error instanceof UnknownWebOutcomeError) || webRetry >= maxWebRetries || controller.signal.aborted) throw error;
-                await mutateRun((current) => current?.id === run.id && current.activeExecution?.requestId === execution.requestId
-                  ? { ...current, message: `${message.question.number}: đang đối soát phản hồi AI Web trước khi retry...` }
-                  : undefined);
-                response = await web.adapter.recoverResponse?.(request, 15_000).catch(() => undefined);
-                if (!response) {
-                  webRetry += 1;
-                  try { conversationIdentity = await createVerifiedConversation(web.adapter); }
-                  catch { throw new UnknownWebOutcomeError("Không đối soát được phản hồi cũ hoặc tạo chat mới; request vẫn chưa xác định kết quả.", execution.requestId); }
-                  const retryReady = await mutateRun((current) => isCurrentExecution(current, run.id, message.executionEpoch) && current?.activeExecution?.requestId === execution.requestId
-                    ? { ...current, conversationIdentity, webUnknownRequestId: undefined, activeExecution: { ...current.activeExecution, status: "waiting" }, message: `${message.question.number}: không có phản hồi dùng được; chuẩn bị retry ${webRetry}/${maxWebRetries} trong chat mới.` }
-                    : undefined);
-                  if (!retryReady) throw new Error("Phiên đã đổi trước khi retry AI Web.");
-                  continue;
-                }
-              }
-              const parsed = parseWebAnswer(response.content, message.question, execution.requestId, settings.confidenceThreshold);
-              const latest = await getRun();
-              if (!isCurrentExecution(latest, run.id, message.executionEpoch) || controller.signal.aborted) throw new Error("Phiên đã dừng hoặc thay đổi; phản hồi cũ bị loại bỏ.");
-              const decision = { ...parsed, source: "manual" as const, executionRequestId: execution.requestId };
-              const updated = await mutateRun((current) => isCurrentExecution(current, run.id, message.executionEpoch) && current?.activeExecution?.requestId === execution.requestId && ["in_flight", "dispatching", "waiting"].includes(current.activeExecution.status)
-                ? { ...current, conversationIdentity, webUnknownRequestId: undefined, webCompletedCount: startNewConversation || webRetry ? 1 : previousCount + 1, webCompletedResponse: { question: message.question, decision }, activeExecution: { ...current.activeExecution, status: "completed" }, message: `${message.question.number}: đã nhận phản hồi hoàn chỉnh từ ${web.binding.fixture ? "local AI fixture" : "AI Web"}${webRetry ? ` sau ${webRetry} lần retry` : ""}.` }
-                : undefined);
-              if (!updated) throw new Error("Phiên đã đổi; phản hồi cũ không được dùng.");
-              return { ok: true, data: decision };
-            } catch (error) {
-              if (error instanceof UnknownWebOutcomeError) {
-                await mutateRun((current) => current?.id === run.id && current.activeExecution?.requestId === execution.requestId
-                  ? { ...current, webUnknownRequestId: execution.requestId, activeExecution: { ...current.activeExecution, status: "unknown" }, status: "paused", message: maxWebRetries ? `Đã hết ${maxWebRetries} lần retry AI Web nhưng kết quả vẫn chưa xác định. Kiểm tra tab AI trước.` : "AI Web đã nhận request nhưng chưa thể xác nhận kết quả. Không tự gửi lại; kiểm tra tab AI trước." }
-                  : undefined);
-              } else if (error instanceof ConfirmedWebCancellationError) {
-                await mutateRun((current) => current?.id === run.id && current.activeExecution?.requestId === execution.requestId
-                  ? { ...current, webUnknownRequestId: undefined, activeExecution: undefined, status: "paused", message: "Fixture xác nhận generation đã dừng trước khi hoàn tất. Câu hiện tại chưa được trả lời và có thể tiếp tục." }
-                  : undefined);
-              }
-              throw error;
-            }
-          }
+          const result = await requestWebAnswer({ run, execution, settings, question: message.question, knowledgeChunks, cacheEvidence, independent: false, controller });
+          const decision = { ...result.parsed, source: "manual" as const, executionRequestId: execution.requestId };
+          const updated = await mutateRun(current => isCurrentExecution(current, run.id, message.executionEpoch) && current?.activeExecution?.requestId === execution.requestId && ["in_flight", "dispatching", "waiting"].includes(current.activeExecution.status)
+            ? { ...current, conversationIdentity: result.conversationIdentity, webRetryProgress: undefined, webUnknownRequestId: undefined, webCompletedCount: result.webCompletedCount, webCompletedResponse: { question: message.question, decision }, activeExecution: { ...current.activeExecution, status: "completed" }, message: `${message.question.number}: đã nhận phản hồi hoàn chỉnh từ AI Web${result.webRetry ? ` sau ${result.webRetry} lần retry` : ""}.` } : undefined);
+          if (!updated) throw new Error("Run changed; stale AI Web response.");
+          return { ok: true, data: decision };
         }
         if (getProvider(run.provider ?? settings.provider).mode === "manual") {
           await ensureExecution(run.id, message.executionEpoch);
@@ -1285,12 +1322,27 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
         if (activeRequests.get(requestId) === controller) activeRequests.delete(requestId);
       }
     }
+    case "SKIP_COMPLETED_PRACTICE": {
+      const run = await getRun();
+      if (!fromTnuContent || !run || run.id !== message.runId || run.executionEpoch !== message.executionEpoch || !isCurrentExecution(run, run.id, message.executionEpoch)
+        || !run.practiceBatch || !run.practiceAutomation?.enabled || run.practiceAutomation.collectCacheWhenFull || run.target.assessmentKind !== "practice"
+        || !sender.url || !isSupportedQuizTarget(sender.url) || quizModuleId(sender.url) !== quizModuleId(run.target.url) || activeRequests.size
+        || !message.score.full || !Number.isFinite(message.score.earned) || !Number.isFinite(message.score.maximum) || message.score.maximum <= 0 || Math.abs(message.score.earned - message.score.maximum) > 0.000001) throw new Error("Không thể bỏ qua bài luyện tập chưa xác nhận đủ điểm.");
+      const step = practiceBatchReviewStep(run, true)!;
+      if (!step.nextTarget) {
+        await updateRun({ status: "completed", message: "Đã hoàn tất chuỗi; bài cuối đã đạt điểm tối đa.", practiceAutomation: { ...run.practiceAutomation, scoreHistory: [...run.practiceAutomation.scoreHistory, message.score], submitPhase: "reviewing" } }, { runId: run.id, executionEpoch: run.executionEpoch, requireActive: true });
+        return { ok: true, data: { batchCompleted: true } };
+      }
+      const nextRun = advancePracticeBatch(run, step.nextTarget, step.nextIndex, `${run.target.name} đã đủ điểm. Đang chuyển sang ${step.nextTarget.courseName} - ${step.nextTarget.name}...`, { ...run.practiceAutomation, attemptNumber: 1, scoreHistory: [], submitPhase: "idle" });
+      await saveRun(nextRun);
+      return { ok: true, data: { nextTarget: step.nextTarget, navigationEpoch: nextRun.executionEpoch } };
+    }
     case "SAVE_REVIEW_ANSWERS": {
       const run = await getRun();
       if (!sender.url || !isReviewForTarget(sender.url, message.target.url)) throw new Error("Trang xem lại không khớp bài học; không lưu cache.");
       const expectedQuizKey = quizKey(message.target);
       if (message.entries.some((entry) => entry.quizKey !== expectedQuizKey || entry.courseId !== message.target.courseId)) throw new Error("Dữ liệu cache không khớp bài đang xem lại.");
-      const matchingRun = run && run.id === message.runId && run.executionEpoch === message.executionEpoch && isReviewForTarget(sender.url, run.target.url) ? run : undefined;
+      const matchingRun = run && run.id === message.runId && run.executionEpoch === message.executionEpoch && run.tnuTabId === sender.tab?.id && quizKey(run.target) === expectedQuizKey && isReviewForTarget(sender.url, run.target.url) ? run : undefined;
       const sourceUrl = sender.url;
       const alreadyCaptured = Boolean(sourceUrl && await wasReviewCaptured(sourceUrl));
       // Memory merge is idempotent. Retry every non-empty review payload so a
@@ -1329,12 +1381,9 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
             const batchStep = practiceBatchReviewStep(matchingRun, true);
             nextTarget = batchStep?.nextTarget;
             if (nextTarget) {
-              const learnedKeys = [...new Set([...(matchingRun.memorySourceQuizKeys ?? []), quizKey(matchingRun.target)])];
-              const nextRun = {
-                ...resetRunForPracticeAttempt({ ...matchingRun, target: nextTarget, memorySourceQuizKey: learnedKeys[0] ?? null, memorySourceQuizKeys: learnedKeys }, { ...matchingRun.practiceAutomation, attemptNumber: 1, scoreHistory: [], submitPhase: "idle" }),
-                practiceBatch: { ...matchingRun.practiceBatch, currentIndex: batchStep!.nextIndex },
-                message: `${matchingRun.target.name} đã đạt ${scoreLabel}. Đang chuyển sang ${nextTarget.name}...`
-              };
+              const nextRun = advancePracticeBatch(matchingRun, nextTarget, batchStep!.nextIndex,
+                `${matchingRun.target.name} đã đạt ${scoreLabel}. Đang chuyển sang ${nextTarget.courseName} - ${nextTarget.name}...`,
+                { ...matchingRun.practiceAutomation, attemptNumber: 1, scoreHistory: [], submitPhase: "idle" });
               await saveRun(nextRun);
               navigationEpoch = nextRun.executionEpoch;
             } else {
@@ -1349,16 +1398,11 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
         const batchStep = matchingRun ? practiceBatchReviewStep(matchingRun, message.reviewComplete && !alreadyCaptured) : undefined;
         if (matchingRun?.practiceBatch && batchStep) {
         nextTarget = batchStep.nextTarget;
-        const learnedKeys = [...new Set([...(matchingRun.memorySourceQuizKeys ?? []), quizKey(matchingRun.target)])];
         if (nextTarget) {
-          await saveRun({
-            ...matchingRun, target: nextTarget, status: "preparing", page: 1, currentQuestion: 0, totalOnPage: 0,
-            manualConversationCount: 0, manualNewChatRequired: true,
-            activeExecution: undefined, processedQuestionIds: [], startAnchorUsed: false, startAnchorPage: undefined, startAnchorIndex: undefined, pendingDecision: undefined, currentQuestionSnapshot: undefined,
-            memorySourceQuizKey: learnedKeys[0] ?? null, memorySourceQuizKeys: learnedKeys,
-            practiceBatch: { ...matchingRun.practiceBatch, currentIndex: batchStep.nextIndex },
-            message: `Đã ghi nhớ ${matchingRun.target.name}. Đang chuyển sang ${nextTarget.name}...`, updatedAt: new Date().toISOString()
-          });
+          const nextRun = advancePracticeBatch(matchingRun, nextTarget, batchStep.nextIndex,
+            `Đã ghi nhớ ${matchingRun.target.name}. Đang chuyển sang ${nextTarget.courseName} - ${nextTarget.name}...`);
+          await saveRun(nextRun);
+          navigationEpoch = nextRun.executionEpoch;
         } else {
           batchCompleted = batchStep.batchCompleted;
           await updateRun({ status: "completed", message: `Đã hoàn tất chuỗi ${matchingRun.practiceBatch.targets.length} bài luyện tập và lưu các đáp án đúng đọc được.` });
@@ -1449,7 +1493,7 @@ async function handle(message: RuntimeMessage, sender: Browser.runtime.MessageSe
 
 export function dispatchMessage(message: RuntimeMessage, sender: Browser.runtime.MessageSender): Promise<RuntimeResponse> {
   return storageAccessReady.then(() => {
-    const control = ["SAVE_SETTINGS", "BEGIN_CREDENTIAL_CHANGE", "COMPLETE_CREDENTIAL_CHANGE", "CANCEL_CREDENTIAL_CHANGE", "SELECT_PROVIDER_MODEL", "TEST_API_CAPABILITY", "SWITCH_PROVIDER", "SELECT_GEMINI_MODEL", "START_RUN", "STOP_RUN", "RESUME_RUN", "RETRY_QUESTION", "SAVE_REVIEW_ANSWERS"].includes(message.type);
+    const control = ["SAVE_SETTINGS", "BEGIN_CREDENTIAL_CHANGE", "COMPLETE_CREDENTIAL_CHANGE", "CANCEL_CREDENTIAL_CHANGE", "SELECT_PROVIDER_MODEL", "TEST_API_CAPABILITY", "SWITCH_PROVIDER", "SELECT_GEMINI_MODEL", "START_RUN", "STOP_RUN", "RESUME_RUN", "RETRY_QUESTION", "SAVE_REVIEW_ANSWERS", "SKIP_COMPLETED_PRACTICE"].includes(message.type);
     const work = control ? controlQueue.then(() => handle(message, sender)) : handle(message, sender);
     if (control) controlQueue = work.catch(() => undefined);
     return work;

@@ -48,3 +48,49 @@ main { padding: 16px; } section > h2, .section-head h2 { margin: 0; font-size: 1
 .unknown-usage-item .inline-actions { flex-wrap: wrap; }
 .unknown-usage-item button { min-width: 0; font-size: 10px; }
 .lecture-status { margin-bottom: 12px; padding: 13px; border: 1px solid #bfdbfe; border-radius: 14px; background: linear-gradient(145deg,#fff,#eff6ff); }.lecture-status > div:first-child { display: flex; align-items: center; gap: 10px; }.lecture-status > div:first-child > span { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 11px; background: #dbeafe; font-size: 19px; }.lecture-status p { margin: 0; min-width: 0; }.lecture-status b,.lecture-status small { display: block; }.lecture-status b { font-size: 11px; line-height: 1.4; }.lecture-status small { margin-top: 3px; color: #64748b; font-size: 9px; }.lecture-status.offline { border-color: #e2e8f0; background: #f8fafc; color: #64748b; }.lecture-status.error,.lecture-status.interaction { border-color: #fcd34d; background: #fffbeb; }.lecture-progress { height: 7px; margin-top: 11px; overflow: hidden; border-radius: 99px; background: #dbeafe; }.lecture-progress i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg,#14b8a6,#2563eb); transition: width .3s; }.lecture-status > small { display: block; margin-top: 5px; text-align: right; color: #64748b; font-size: 8px; }.lecture-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }.lecture-safety b { color: #0f766e; font-size: 11px; }.lecture-safety p { margin: 7px 0 0; color: #64748b; font-size: 9px; line-height: 1.5; }
+
+.lecture-status.setting-up { border-color: #99d8d0; background: linear-gradient(145deg, #fff, #f0fdfa); }
+.lecture-status.setting-up > div:first-child > span { background: #ccfbf1; color: #0f766e; }
+.lecture-spinner { display: inline-block; width: 14px; height: 14px; flex: 0 0 auto; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: lecture-spin .75s linear infinite; }
+.lecture-status .lecture-spinner { width: 20px; height: 20px; }
+.lecture-actions button[aria-busy="true"] { display: flex; gap: 7px; align-items: center; justify-content: center; opacity: 1; cursor: wait; }
+@keyframes lecture-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .lecture-spinner { animation: none; } }
+
+/* Batch tracking uses the same palette as the side panel, with stable status labels. */
+.batch-tracker { background: #fff; border: 1px solid #dce6e9; border-radius: 14px; padding: 13px; margin: 0 0 13px; box-shadow: 0 3px 10px #183a4410; }
+.batch-tracker-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.batch-tracker-heading h2 { font-size: 13px; line-height: 1.4; margin: 0; color: #162033; }
+.batch-tracker-count { display: flex; align-items: baseline; justify-content: space-between; margin-top: 11px; color: #0f766e; font-variant-numeric: tabular-nums; }
+.batch-tracker-count strong { font-size: 29px; line-height: 1; letter-spacing: -.04em; }
+.batch-tracker-count strong span { font-size: 17px; color: #64748b; font-weight: 650; letter-spacing: -.02em; }
+.batch-tracker-count > span { font-weight: 800; font-size: 14px; }
+.batch-tracker-bar { height: 8px; background: #e6edf0; border-radius: 100px; overflow: hidden; margin: 9px 0 7px; }
+.batch-tracker-bar i { display: block; height: 100%; border-radius: inherit; background: #0d9488; transition: width .25s ease; }
+.batch-tracker-meta { display: flex; flex-wrap: wrap; justify-content: space-between; font-size: 10px; color: #64748b; gap: 4px; margin-bottom: 11px; }
+.batch-tracker-list { padding: 0; margin: 0; list-style: none; max-height: 285px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; border-block: 1px solid #edf1f4; }
+.batch-tracker-list:focus-visible { outline: 2px solid #0d9488; outline-offset: 2px; }
+.batch-tracker-item { display: grid; grid-template-columns: 25px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 9px 4px; border-bottom: 1px solid #edf1f4; }
+.batch-tracker-item:last-child { border-bottom: 0; }
+.batch-tracker-item.current { background: #f0fdfa; box-shadow: inset 3px 0 #0d9488; padding-inline: 7px 4px; }
+.batch-tracker-item.current.retrying,.batch-tracker-item.current.awaiting_user,.batch-tracker-item.current.paused { background: #fffbeb; box-shadow: inset 3px 0 #d97706; }
+.batch-tracker-item.current.error { background: #fff1f2; box-shadow: inset 3px 0 #e11d48; }
+.batch-step-icon { display: grid; place-items: center; width: 25px; height: 25px; border-radius: 50%; background: #edf2f7; font-size: 11px; font-weight: 800; color: #64748b; }
+.batch-tracker-item.completed .batch-step-icon { color: #047857; background: #d1fae5; }
+.batch-tracker-item.current .batch-step-icon { background: #ccfbf1; color: #0f766e; }
+.batch-tracker-item.current.retrying .batch-step-icon,.batch-tracker-item.current.paused .batch-step-icon,.batch-tracker-item.current.awaiting_user .batch-step-icon { background: #fef3c7; color: #92400e; }
+.batch-tracker-item.current.error .batch-step-icon { background: #ffe4e6; color: #be123c; }
+.batch-step-content { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.batch-step-content b { color: #1e293b; font-size: 11px; line-height: 1.35; }
+.batch-step-content > span { color: #64748b; font-size: 10px; line-height: 1.35; }
+.batch-step-content > small:empty { display: none; }
+.batch-step-content > small { color: #475569; font-size: 9px; line-height: 1.4; }
+.batch-status { display: inline-flex; align-items: center; justify-content: center; text-align: center; white-space: normal; max-width: 100px; border-radius: 6px; padding: 4px 6px; font-size: 9px; font-weight: 800; line-height: 1.3; font-variant-numeric: tabular-nums; background: #f1f5f9; color: #475569; }
+.batch-status.completed { background: #dcfce7; color: #166534; }
+.batch-status.running,.batch-status.preparing { color: #0f766e; background: #ccfbf1; }
+.batch-status.retrying,.batch-status.awaiting_user,.batch-status.paused { background: #fef3c7; color: #92400e; }
+.batch-status.error { color: #be123c; background: #ffe4e6; }
+.batch-tracker-feedback { margin: 9px 0 0; padding: 8px; border-radius: 8px; background: #fffbeb; color: #92400e; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
+.batch-tracker-feedback.error { color: #be123c; background: #fff1f2; }
+.batch-tracker-feedback.completed { color: #166534; background: #dcfce7; }
+@media (prefers-reduced-motion: reduce) { .batch-tracker-bar i { transition: none; } }

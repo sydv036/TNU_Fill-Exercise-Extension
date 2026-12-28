@@ -1,3 +1,5 @@
+import { effectiveScormTimelineRate } from "../src/scorm-accelerator";
+
 const CLOCK_EVENT = "tnu-scorm-clock-settings";
 const CLOCK_RATE_ATTRIBUTE = "data-tnu-scorm-clock-rate";
 const CLOCK_APPLIED_ATTRIBUTE = "data-tnu-scorm-clock-applied";
@@ -93,7 +95,8 @@ export default defineContentScript({
     const applyRate = () => {
       const raw = document.documentElement?.getAttribute(CLOCK_RATE_ATTRIBUTE);
       const next = Number(raw);
-      const safe = Number.isFinite(next) && next > 0 && next <= 16 ? next : 1;
+      const safe = effectiveScormTimelineRate(next);
+      if (rate === safe && document.documentElement?.getAttribute(CLOCK_APPLIED_ATTRIBUTE) === String(safe)) return;
       const now = nativePerformanceNow?.() ?? 0;
       const epochNow = NativeDate.now();
       virtualAnchor = virtualNow(now);

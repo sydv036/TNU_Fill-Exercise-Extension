@@ -65,11 +65,13 @@ describe("submission safety", () => {
     expect(backgroundSource).not.toContain("apiKey: message.apiKey");
   });
 
-  it("reconciles an uncertain AI Web response before a bounded retry", () => {
-    expect(backgroundSource).toContain("run.practiceAutomation?.enabled ? run.practiceAutomation.webRetryCount : 0");
-    expect(backgroundSource).toContain("recoverResponse?.(request, 15_000)");
+  it("reconciles an uncertain AI Web response before an unlimited retry", () => {
+    expect(backgroundSource).not.toContain("webAutoRetryCount");
+    expect(backgroundSource).toContain("recoverResponse(request, 15_000)");
     expect(backgroundSource).toContain("createVerifiedConversation");
-    expect(backgroundSource).toContain("webRetry >= maxWebRetries");
+    expect(backgroundSource).not.toContain("maxWebRetries");
+    expect(backgroundSource).toContain("if (!isRecoveredWebResponse(recovered, request)) throw error;");
+    expect(backgroundSource).toContain("planWebRetry(error, webRetry)");
   });
 
   it("recovers full-score automation for an active practice batch after upgrade", () => {

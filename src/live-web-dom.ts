@@ -1,4 +1,5 @@
 import type { WebProviderId } from "./types";
+import { classifyWebFailure, correlatedJsonObjects } from "./web-adapter";
 
 export interface LiveWebDomProfile {
   editorSelectors: readonly string[];
@@ -48,11 +49,11 @@ export const LIVE_WEB_DOM_PROFILES: Record<WebProviderId, LiveWebDomProfile> = {
     sendSelectors: ['[role="button"].ds-button--primary.ds-button--filled.ds-button--circle:not(.ds-button--disabled)'],
     stopSelectors: ['[role="button"].ds-button--primary.ds-button--filled.ds-button--circle:not(.ds-button--disabled)'],
     assistantSelectors: ['.ds-message:has(.ds-assistant-message-main-content)', '.ds-assistant-message-main-content'],
-    userSelectors: ['.ds-message:has(.ds-collapsible-text):not(:has(.ds-assistant-message-main-content))'],
+    userSelectors: ['.ds-user-message', '.ds-message:has(.ds-collapsible-text):not(:has(.ds-assistant-message-main-content))'],
     // On the current responsive DeepSeek header the new-chat control is the
     // 44px XL icon button with an explicit min-width. The generic M buttons
     // include off-canvas sidebar controls and can silently click the wrong UI.
-    newChatSelectors: ['[role="button"].ds-button--xl[style*="min-width"]'],
+    newChatSelectors: ['a[aria-label*="New chat" i]', 'button[aria-label*="New chat" i]', '[role="button"].ds-button--xl[style*="min-width"]'],
     fileInputSelectors: ['input[type="file"][accept*="image"]', 'input[type="file"]']
   }
 };
@@ -78,61 +79,63 @@ function chatGptSemanticTurns(role: "assistant" | "user", root: ParentNode): HTM
   return turns;
 }
 
-function correlatedJsonObject(text: string, requestId: string, questionId: string): string | undefined {
-  for (let start = 0; start < text.length; start++) {
-    if (text[start] !== "{") continue;
-    let depth = 0;
-    let quoted = false;
-    let escaped = false;
-    for (let end = start; end < text.length; end++) {
-      const character = text[end]!;
-      if (quoted) {
-        if (escaped) escaped = false;
-        else if (character === "\\") escaped = true;
-        else if (character === '"') quoted = false;
-        continue;
-      }
-      if (character === '"') { quoted = true; continue; }
-      if (character === "{") depth++;
-      if (character !== "}") continue;
-      depth--;
-      if (depth !== 0) continue;
-      const candidate = text.slice(start, end + 1);
-      try {
-        const value = JSON.parse(candidate) as Record<string, unknown>;
-        if (value.requestId === requestId && value.questionId === questionId
-          && Array.isArray(value.selectedOptionIds) && typeof value.confidence === "number"
-          && typeof value.needsHumanReview === "boolean") return candidate;
-      } catch { /* A surrounding element can contain non-JSON braces; keep scanning. */ }
-      break;
-    }
-  }
-  return undefined;
+function isUserOrEditor(element: HTMLElement, provider: WebProviderId): boolean {
+  return Boolean(element.closest([...LIVE_WEB_DOM_PROFILES[provider].userSelectors, ...LIVE_WEB_DOM_PROFILES[provider].editorSelectors, '[data-message-author-role="user"]', '[data-turn="user"]'].join(",")));
 }
 
-export function findCorrelatedLiveResponse(
-  provider: WebProviderId,
-  requestId: string,
-  questionId: string,
-  root: ParentNode = document
-): { element: HTMLElement; content: string } | undefined {
-  if (provider !== "chatgpt_web" && provider !== "deepseek_web") return undefined;
-  const selector = [
-    '[data-message-author-role="assistant"]', '[data-turn="assistant"]',
-    'article', '[data-testid^="conversation-turn-"]',
-    'main [class~="markdown"]', 'main [class*="markdown"]',
-    'main pre', 'main code', 'main div',
-    '.ds-message', '.ds-assistant-message-main-content', '.ds-markdown'
-  ].join(",");
-  const candidates = [...root.querySelectorAll<HTMLElement>(selector)]
-    .map((element) => ({ element, text: liveResponseText(element) }))
-    .filter(({ text }) => text.includes(requestId) && text.includes(questionId) && text.includes("selectedOptionIds"))
-    .sort((left, right) => left.text.length - right.text.length);
-  for (const { element, text } of candidates) {
-    const content = correlatedJsonObject(text, requestId, questionId);
-    if (content) return { element, content };
+export function liveResponseCandidates(element: HTMLElement): string[] {
+  const values = new Set<string>();
+  for (const node of [element, ...element.querySelectorAll<HTMLElement>('pre, code, [data-raw], [data-raw-json], [data-json], [data-code]')]) {
+    for (const attribute of ['data-raw', 'data-raw-json', 'data-json', 'data-code']) {
+      const value = node.getAttribute(attribute); if (value) values.add(value.trim());
+    }
+    const raw = node.textContent?.trim(); if (raw) values.add(raw);
+    const rendered = liveResponseText(node); if (rendered) values.add(rendered);
   }
-  return undefined;
+  return [...values];
+}
+
+export function findCorrelatedLiveResponse(provider: WebProviderId, requestId: string, questionId: string, root: ParentNode = document): { element: HTMLElement; content: string } | undefined {
+  const known = liveAssistantMessages(provider, root);
+  // Role-less fallback is limited to response-like markup, never the general page/user composer.
+  const fallback = provider === "chatgpt_web" || provider === "deepseek_web" ? [...root.querySelectorAll<HTMLElement>('main [class~="markdown"], main [class*="markdown"], main pre, main code, .ds-assistant-message-main-content, .ds-markdown')] : [];
+  const candidates = [...new Set([...known, ...fallback])].filter(element => !isUserOrEditor(element, provider));
+  const matched = new Map<string, HTMLElement>();
+  for (const element of candidates) {
+    for (const text of liveResponseCandidates(element)) {
+      if (!text.includes(requestId) || !text.includes(questionId) || !text.includes("selectedOptionIds")) continue;
+      for (const content of correlatedJsonObjects(text, requestId, questionId)) if (!matched.has(content)) matched.set(content, element);
+    }
+  }
+  if (matched.size !== 1) return undefined;
+  const [content, element] = matched.entries().next().value!;
+  return { element, content };
+}
+
+export interface LiveProviderNotice { element: HTMLElement; text: string; inline: boolean; }
+
+export function findLiveProviderFailures(provider: WebProviderId, root: ParentNode = document): LiveProviderNotice[] {
+  const alerts = [...root.querySelectorAll<HTMLElement>('[role="alert"], [aria-live="assertive"], [data-testid*="error" i]')];
+  const visible = (element: HTMLElement) => !element.closest('[hidden], [aria-hidden="true"]') && element.getClientRects().length > 0 && !isUserOrEditor(element, provider);
+  const notices: LiveProviderNotice[] = [];
+  // Some providers render an error as plain text without a message role or alert.
+  // Only consider short, standalone notices, not arbitrary words inside a response.
+  const inlinePattern = /^(?:messages? (?:are )?too frequent|requests? (?:are )?too frequent|too many (?:messages|requests)|rate[ -]?limit|sending (?:messages|requests) too (?:fast|quickly)|request frequency|server (?:is )?busy|something went wrong|temporarily unavailable|unable to load|failed to load|daily (?:limit|quota)|quota (?:exceeded|exhausted)|usage limit)/i;
+  for (const element of root.querySelectorAll<HTMLElement>('div, p, span, [role="status"]')) {
+    if (element.childElementCount || element.closest('pre, code, button, [role="button"], nav, aside') || !visible(element)) continue;
+    const text = liveResponseText(element);
+    if (text.length <= 260 && inlinePattern.test(text) && classifyWebFailure(text)) notices.push({ element, text, inline: true });
+  }
+  for (const element of alerts) {
+    if (!visible(element)) continue;
+    const text = liveResponseText(element);
+    if (!classifyWebFailure(text)) continue;
+    // Prefer the actual alert container for global blocks; assistant notices are historical after completion.
+    const inline = liveAssistantMessages(provider, root).some(message => message.contains(element) || element.contains(message));
+    for (let i = notices.length - 1; i >= 0; i--) if (element.contains(notices[i]!.element)) notices.splice(i, 1);
+    notices.push({ element, text, inline });
+  }
+  return notices;
 }
 
 function firstVisible<T extends Element>(selectors: readonly string[], root: ParentNode = document): T | undefined {
@@ -157,6 +160,14 @@ export function findLiveStopButton(provider: WebProviderId, root: ParentNode = d
   if (provider === "deepseek_web") {
     const editor = findLiveEditor(provider, root);
     if (editor instanceof HTMLTextAreaElement && editor.value.trim()) return undefined;
+    // The shared circle is also the idle Send arrow, including in nonempty chats.
+    const candidate = firstVisible<HTMLElement>(LIVE_WEB_DOM_PROFILES[provider].stopSelectors, root);
+    if (!candidate || candidate.getAttribute("aria-disabled") === "true") return undefined;
+    const label = [candidate.getAttribute("aria-label"), candidate.getAttribute("title"), candidate.getAttribute("data-testid"), candidate.textContent].filter(Boolean).join(" ");
+    if (/stop|cancel generation/i.test(label)) return candidate;
+    if (/send|submit/i.test(label)) return undefined;
+    if (candidate.querySelector("svg rect") || liveAssistantMessages(provider, root).some(message => message.matches('[aria-busy="true"], [data-is-streaming="true"], .streaming') || message.querySelector('[aria-busy="true"], [data-is-streaming="true"], .streaming'))) return candidate;
+    return undefined;
   }
   return firstVisible<HTMLElement>(LIVE_WEB_DOM_PROFILES[provider].stopSelectors, root);
 }

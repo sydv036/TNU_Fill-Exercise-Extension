@@ -65,7 +65,7 @@ export function practiceReviewTransition(
   };
 }
 
-export function resetRunForPracticeAttempt(run: RunSession, automation: PracticeAutomationState): RunSession {
+export function resetRunForPracticeAttempt(run: RunSession, automation: PracticeAutomationState | undefined): RunSession {
   return {
     ...run,
     executionEpoch: crypto.randomUUID(),
@@ -75,6 +75,7 @@ export function resetRunForPracticeAttempt(run: RunSession, automation: Practice
     totalOnPage: 0,
     activeExecution: undefined,
     webUnknownRequestId: undefined,
+    webRetryProgress: undefined,
     webCompletedResponse: undefined,
     processedQuestionIds: [],
     startAnchorUsed: false,
@@ -83,6 +84,6 @@ export function resetRunForPracticeAttempt(run: RunSession, automation: Practice
     pendingDecision: undefined,
     currentQuestionSnapshot: undefined,
     practiceAutomation: automation,
-    message: `Đang chuẩn bị lần làm ${automation.attemptNumber}/${automation.maxAttempts}...`
+    message: automation ? `Đang chuẩn bị lần làm ${automation.attemptNumber}/${automation.maxAttempts}...` : "Đang chuẩn bị bài luyện tập tiếp theo..."
   };
 }

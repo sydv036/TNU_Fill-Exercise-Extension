@@ -1,5 +1,5 @@
-import type { AIRequest, AIResponse, ProviderStatus } from "../src/web-adapter";
-import { findCorrelatedLiveResponse, findLiveEditor, findLiveFileInput, findLiveSendButton, findLiveStopButton, findNewChatControl, isLiveGenerating, liveAssistantMessages, liveResponseText, liveUserMessageCount } from "../src/live-web-dom";
+import { classifyWebFailure, planWebRetry, type AIRequest, type AIResponse, type ProviderStatus } from "../src/web-adapter";
+import { findCorrelatedLiveResponse, findLiveProviderFailures, findLiveEditor, findLiveFileInput, findLiveSendButton, findLiveStopButton, findNewChatControl, isLiveGenerating, liveAssistantMessages, liveResponseText, liveUserMessageCount } from "../src/live-web-dom";
 import { isBlankWebConversation, providerForWebUrl } from "../src/web-tabs";
 
 interface LiveMessage { type: string; request?: AIRequest; requestId?: string; timeoutMs?: number; }
@@ -7,18 +7,33 @@ interface PreparedLiveRequest {
   request: AIRequest;
   baselineResponses: Set<HTMLElement>;
   baselineUserCount: number;
+  baselineFailures: Map<HTMLElement, string>;
   submitted: boolean;
   cancelRequested: boolean;
   stopClicked: boolean;
 }
 
-const LIVE_BRIDGE_VERSION = "3.4.1";
+const LIVE_BRIDGE_VERSION = "3.5.13";
 
 const providerId = providerForWebUrl(location.href);
 let conversationIdentity = `live-conversation-${crypto.randomUUID()}`;
 let knownConversationUrl = conversationUrl();
 let prepared: PreparedLiveRequest | undefined;
+let preparingRequestId: string | undefined;
 let latestResponseIdentity: string | undefined;
+// An inline error remains in chat history after the provider cooldown. It must not
+// restart that cooldown forever. Global alerts and hard quotas remain blocking.
+const inlineCooldowns = new WeakMap<HTMLElement, { text: string; until: number }>();
+function notices() { return providerId ? findLiveProviderFailures(providerId) : []; }
+function newNotice(state: PreparedLiveRequest) {
+  return notices().find(notice => state.baselineFailures.get(notice.element) !== notice.text);
+}
+function rememberCooldown(notice: ReturnType<typeof notices>[number]) {
+  const failure = classifyWebFailure(notice.text);
+  if (!notice.inline || failure?.kind !== "temporary_rate_limit") return;
+  const plan = planWebRetry(failure, 0);
+  if (plan) inlineCooldowns.set(notice.element, { text: notice.text, until: Date.now() + plan.delayMs });
+}
 
 function conversationUrl(): string {
   return `${location.origin}${location.pathname}${location.search}`;
@@ -34,6 +49,13 @@ function status(): ProviderStatus {
   if (!providerId) return { providerId: "gemini_web", state: "unsupported", message: "Website này không phải AI Web được hỗ trợ.", supportsImages: false, canAutomate: false };
   syncConversationIdentity();
   const editor = findLiveEditor(providerId);
+  const failure = notices().find(notice => {
+    const previous = inlineCooldowns.get(notice.element);
+    if (notice.inline && previous?.text === notice.text && previous.until <= Date.now()) return false;
+    if (!previous || previous.text !== notice.text) rememberCooldown(notice);
+    return true;
+  });
+  if (failure) return { providerId, state: "blocked", message: failure.text, supportsImages: Boolean(findLiveFileInput(providerId)), canAutomate: false };
   const loginVisible = Boolean(document.querySelector('input[type="email"], input[type="password"], a[href*="login" i], button[data-testid*="login" i]'));
   return {
     providerId,
@@ -106,21 +128,29 @@ async function prepareRequest(request: AIRequest): Promise<void> {
   if (request.conversationIdentity !== conversationIdentity) throw new Error("Cuộc trò chuyện đã thay đổi; hãy bind lại hoặc tạo chat mới.");
   const editor = findLiveEditor(providerId);
   if (!editor) throw new Error("Không tìm thấy editor AI Web.");
-  await attachImages(request);
-  setEditorText(editor, request.prompt);
-  prepared = { request, baselineResponses: new Set(liveAssistantMessages(providerId)), baselineUserCount: liveUserMessageCount(providerId), submitted: false, cancelRequested: false, stopClicked: false };
+  preparingRequestId = request.requestId;
+  try {
+    await attachImages(request);
+    syncConversationIdentity();
+    if (preparingRequestId !== request.requestId || conversationIdentity !== request.conversationIdentity || !editor.isConnected) throw new Error("Old AI preparation was abandoned.");
+    setEditorText(editor, request.prompt);
+    prepared = { request, baselineResponses: new Set(liveAssistantMessages(providerId)), baselineUserCount: liveUserMessageCount(providerId), baselineFailures: new Map(notices().map(notice => [notice.element, notice.text])), submitted: false, cancelRequested: false, stopClicked: false };
+  } finally { if (preparingRequestId === request.requestId) preparingRequestId = undefined; }
 }
 
 async function submitRequest(requestId: string): Promise<{ dispatched: boolean }> {
   if (!providerId || !prepared || prepared.request.requestId !== requestId) throw Object.assign(new Error("Không có prompt khớp request để gửi."), { dispatched: false });
+  const state = prepared;
   const button = await waitFor(() => {
+    if (prepared !== state) throw new Error("Old request was abandoned.");
     const candidate = findLiveSendButton(providerId);
     return candidate && candidate.getAttribute("aria-disabled") !== "true" && !candidate.classList.contains("ds-button--disabled") && !(candidate instanceof HTMLButtonElement && candidate.disabled) ? candidate : undefined;
   }, 5000, "Không tìm thấy nút gửi đang khả dụng.").catch((error) => { throw Object.assign(error, { dispatched: false }); });
-  prepared.submitted = true;
+  if (prepared !== state) throw Object.assign(new Error("Old request was abandoned."), { dispatched: false });
+  state.submitted = true;
   button.click();
   try {
-    await waitFor(() => liveUserMessageCount(providerId) > prepared!.baselineUserCount || isLiveGenerating(providerId) || liveAssistantMessages(providerId).some((item) => !prepared!.baselineResponses.has(item)) ? true : undefined, 4000, "Đã bấm gửi nhưng chưa xác nhận được provider đã nhận prompt.");
+    await waitFor(() => liveUserMessageCount(providerId) > state.baselineUserCount || isLiveGenerating(providerId) || liveAssistantMessages(providerId).some((item) => !state.baselineResponses.has(item)) || Boolean(newNotice(state)) ? true : undefined, 4000, "Đã bấm gửi nhưng chưa xác nhận được provider đã nhận prompt.");
   } catch (error) { throw Object.assign(error instanceof Error ? error : new Error(String(error)), { dispatched: true }); }
   return { dispatched: true };
 }
@@ -143,60 +173,38 @@ async function waitForResponse(requestId: string): Promise<AIResponse> {
   const state = prepared;
   const timeoutMs = Math.max(30_000, Math.min(state.request.timeoutMs ?? 300_000, 1_800_000));
   const started = Date.now();
+  let settledSince = 0;
   let lastText = "";
-  let settledSamples = 0;
-  while (Date.now() - started < timeoutMs) {
+  let lastElement: HTMLElement | undefined;
+  while (Date.now() - started < timeoutMs + 5_000) {
+    if (prepared !== state || conversationIdentity !== state.request.conversationIdentity) throw new Error("Old AI request was abandoned.");
     if (state.cancelRequested) {
       if (!state.stopClicked) {
         const stop = findLiveStopButton(providerId);
-        if (!stop) throw new Error("Không tìm thấy nút dừng; kết quả request vẫn chưa xác định.");
+        if (!stop) throw new Error("No stop control is available; request outcome is unknown.");
         state.stopClicked = true; stop.click();
       }
       if (!isLiveGenerating(providerId)) return { requestId, executionEpoch: state.request.executionEpoch, questionId: state.request.questionId, conversationIdentity: state.request.conversationIdentity, responseIdentity: "cancelled", role: "assistant", complete: false, cancelled: true, content: "" };
     }
     const response = newAssistantResponse(state);
     const correlated = findCorrelatedLiveResponse(providerId, requestId, state.request.questionId);
-    const responseElement = response ?? correlated?.element;
-    const responseText = response ? liveResponseText(response) : correlated?.content ?? "";
-    // ChatGPT and DeepSeek can briefly pause while streaming. A generic "text is stable" check
-    // can therefore return a truncated JSON object before the closing brace arrives.
-    // Only expose ChatGPT content after a complete, correlated JSON object exists.
-    const requiresCompleteJson = providerId === "chatgpt_web" || providerId === "deepseek_web";
-    const text = requiresCompleteJson ? correlated?.content ?? "" : responseText;
-    const generating = responseElement ? isLiveGenerating(providerId, responseElement) : true;
-    if (responseElement && text && !generating) {
-      settledSamples = text === lastText ? settledSamples + 1 : 0;
-      lastText = text;
-      if (settledSamples >= 2) {
+    const notice = newNotice(state);
+    // A correlated object can use role-less markup. For invalid responses require a new assistant turn or an explicit new provider notice.
+    const responseElement = correlated?.element ?? notice?.element ?? response;
+    const text = correlated?.content ?? notice?.text ?? (response ? liveResponseText(response) : "");
+    if (responseElement && text && ((!correlated && notice) || (!isLiveGenerating(providerId, responseElement) && (!response || !isLiveGenerating(providerId, response))))) {
+      if (text !== lastText || responseElement !== lastElement) settledSince = Date.now();
+      lastText = text; lastElement = responseElement;
+      const stableMs = correlated || classifyWebFailure(text) ? 500 : 2500;
+      if (Date.now() - settledSince >= stableMs) {
+        if (notice && !correlated) rememberCooldown(notice);
         latestResponseIdentity = responseIdentity(responseElement);
         return { requestId, executionEpoch: state.request.executionEpoch, questionId: state.request.questionId, conversationIdentity: state.request.conversationIdentity, responseIdentity: latestResponseIdentity, role: "assistant", complete: true, content: text };
       }
-    } else { lastText = text; settledSamples = 0; }
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    } else { lastText = ""; lastElement = undefined; settledSince = 0; }
+    await new Promise(resolve => setTimeout(resolve, 250));
   }
-  // Give a response that arrived exactly at the deadline a short, bounded settle window.
-  const graceStarted = Date.now();
-  while (Date.now() - graceStarted < 5_000) {
-    const response = newAssistantResponse(state);
-    const correlated = findCorrelatedLiveResponse(providerId, requestId, state.request.questionId);
-    const responseElement = response ?? correlated?.element;
-    const responseText = response ? liveResponseText(response) : correlated?.content ?? "";
-    const requiresCompleteJson = providerId === "chatgpt_web" || providerId === "deepseek_web";
-    const text = requiresCompleteJson ? correlated?.content ?? "" : responseText;
-    if (responseElement && text && !isLiveGenerating(providerId, responseElement)) {
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      const latestCorrelated = findCorrelatedLiveResponse(providerId, requestId, state.request.questionId);
-      const settledText = requiresCompleteJson
-        ? latestCorrelated?.content ?? ""
-        : response ? liveResponseText(response) : latestCorrelated?.content ?? "";
-      if (settledText === text && !isLiveGenerating(providerId, responseElement)) {
-        latestResponseIdentity = responseIdentity(responseElement);
-        return { requestId, executionEpoch: state.request.executionEpoch, questionId: state.request.questionId, conversationIdentity: state.request.conversationIdentity, responseIdentity: latestResponseIdentity, role: "assistant", complete: true, content: settledText };
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  throw new Error(`Hết ${Math.round(timeoutMs / 1000)} giây chờ AI Web hoàn tất; không tự gửi lại request.`);
+  throw new Error(`Hết ${Math.round(timeoutMs / 1000)} giây chờ AI Web hoàn tất.`);
 }
 
 async function recoverResponse(request: AIRequest, timeoutMs = 15_000): Promise<AIResponse | undefined> {
@@ -204,9 +212,12 @@ async function recoverResponse(request: AIRequest, timeoutMs = 15_000): Promise<
   const started = Date.now();
   while (Date.now() - started < Math.max(0, Math.min(timeoutMs, 30_000))) {
     syncConversationIdentity();
+    if (conversationIdentity !== request.conversationIdentity) return undefined;
     const correlated = findCorrelatedLiveResponse(providerId, request.requestId, request.questionId);
     if (correlated?.element && correlated.content && !isLiveGenerating(providerId, correlated.element)) {
       await new Promise((resolve) => setTimeout(resolve, 500));
+      syncConversationIdentity();
+      if (conversationIdentity !== request.conversationIdentity) return undefined;
       const settled = findCorrelatedLiveResponse(providerId, request.requestId, request.questionId);
       if (settled?.content === correlated.content && !isLiveGenerating(providerId, settled.element)) {
         latestResponseIdentity = responseIdentity(settled.element);
@@ -220,8 +231,14 @@ async function recoverResponse(request: AIRequest, timeoutMs = 15_000): Promise<
 
 async function createConversation(): Promise<void> {
   if (!providerId) throw new Error("Provider AI Web không hợp lệ.");
-  if (prepared?.submitted) throw new Error("Không thể tạo chat mới khi request cũ chưa được cleanup.");
-  if (isBlankWebConversation(providerId, location.href) && findLiveEditor(providerId)) {
+  // The background may abandon a timed-out request. Fence its old waiter before changing chats.
+  preparingRequestId = undefined;
+  prepared = undefined;
+  if (isLiveGenerating(providerId)) {
+    findLiveStopButton(providerId)?.click();
+    await waitFor(() => !isLiveGenerating(providerId) ? true : undefined, 2000, "Old generation still running.").catch(() => undefined);
+  }
+  if (isBlankWebConversation(providerId, location.href) && findLiveEditor(providerId) && !liveAssistantMessages(providerId).length && !liveUserMessageCount(providerId) && !isLiveGenerating(providerId)) {
     knownConversationUrl = conversationUrl();
     conversationIdentity = `live-conversation-${crypto.randomUUID()}`;
     latestResponseIdentity = undefined;
@@ -231,8 +248,7 @@ async function createConversation(): Promise<void> {
   const control = findNewChatControl(providerId);
   if (!control) throw new Error("Không tìm thấy nút tạo cuộc trò chuyện mới.");
   control.click();
-  await waitFor(() => findLiveEditor(providerId) && (isBlankWebConversation(providerId, location.href)
-    || (liveAssistantMessages(providerId).length === 0 && liveUserMessageCount(providerId) === 0)) ? true : undefined, 12_000, "Không xác minh được cuộc trò chuyện mới.");
+  await waitFor(() => findLiveEditor(providerId) && liveAssistantMessages(providerId).length === 0 && liveUserMessageCount(providerId) === 0 && !isLiveGenerating(providerId) ? true : undefined, 12_000, "Không xác minh được cuộc trò chuyện mới.");
   knownConversationUrl = conversationUrl();
   conversationIdentity = `live-conversation-${crypto.randomUUID()}`;
   latestResponseIdentity = undefined;
@@ -264,7 +280,7 @@ export default defineContentScript({
         sendResponse({ ok: true }); return false;
       }
       if (message.type === "WEB_LIVE_NEW_CONVERSATION") return respond(createConversation);
-      if (message.type === "WEB_LIVE_CLEANUP") { prepared = undefined; knownConversationUrl = conversationUrl(); sendResponse({ ok: true }); return false; }
+      if (message.type === "WEB_LIVE_CLEANUP") { if (!message.requestId || preparingRequestId === message.requestId) preparingRequestId = undefined; if (!message.requestId || prepared?.request.requestId === message.requestId) { prepared = undefined; knownConversationUrl = conversationUrl(); } sendResponse({ ok: true }); return false; }
       return false;
     });
   }
