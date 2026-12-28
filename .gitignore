@@ -3,7 +3,7 @@ node_modules/
 coverage/
 test-results/
 playwright-report/
-release/
+# release/
 *.log
 .env*
 !.env.example

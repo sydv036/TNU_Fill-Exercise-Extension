@@ -1,0 +1,57 @@
+{
+  "release": "3.5.4",
+  "builtAt": "2026-11-06T16:05:42.067Z",
+  "buildId": "b9bfe76e-02c7-4267-807e-87f2cfa88d31",
+  "sourceSha256": "a16bda9d86b7a04db674fa17c4ec35837a7ac2413f038b34589fb15d24bf9498",
+  "output": "isolated staging directory; no .output cleanup",
+  "artifacts": {
+    "chrome": {
+      "directory": "chrome-mv3",
+      "manifestVersion": "3.5.4",
+      "manifestSha256": "041d1227a8e58666eca38389aed8e95d1639a76228e610489e88cdaf122fe25e",
+      "fileCount": 16,
+      "files": {
+        "assets/content.mjs": "936e8f020d4e965827f0ec5a7573ee8d596ad4777eba57826ee53795eb9742c3",
+        "assets/content2.mjs": "4fd01132440ab59bc839a16fc7c4f85fb523a6efffecb917341926945a5876cd",
+        "assets/sidepanel-y54B1vLI.css": "d8e4c0cdc5dd47c16d74bcf09d182022e16227a8f753fe3698c515901713cf8d",
+        "background.js": "d6c8b0c73afcdf27c0597b3569920a66522cbe0607b53fd29758120e035cfa38",
+        "chunks/sidepanel-BsUCFV-3.js": "9004f7864cd0ae2e2ddae7392fd50f4c42fe77635e934de0b44ddbb2059032f9",
+        "content-scripts/content.js": "04c8b869d8252de5a4498ebf44aaa080fda69654be8ac4b04fd6c80696a9ed32",
+        "content-scripts/live-web.js": "7752446143ce2f837013d898fe2841924fc50d6b44685d9e9cd70de536c05507",
+        "content-scripts/scorm-accelerator.js": "a570f84963f5180a0210e0fe3a62af5babb3069b2ec490c317263a09194c9eaa",
+        "content-scripts/scorm-clock-main.js": "f32a52583d4923f56af936aa503720a17a0b5a4c63f34f98956142f4567c26e1",
+        "content-scripts/web-fixture.js": "36ee98ff7b8da7fbf09c9bb4e41b9a08e934bc4f98117fa92d2d23f65802087c",
+        "icon-128.png": "d8bc21ce0c747d3543d4216e6ce758dd407d13663a29d423f0a577aa8510bf38",
+        "icon-16.png": "4db8829963a233d00fe21a2b066a76b16bc892e45a5c058bf9b6e37755c36578",
+        "icon-48.png": "0ae18ca10721c4efd33b5271568b50c57b2a8eacaee2ed54286d51b93063fdad",
+        "icon.svg": "f75608f92153e21d98ba9d9b72936ac8ae8594a0bee0d4b3de365513f1dd98df",
+        "manifest.json": "041d1227a8e58666eca38389aed8e95d1639a76228e610489e88cdaf122fe25e",
+        "sidepanel.html": "f7cc2d339d9a0ec7db04fcce17774c778a9e3736ce2f791d1f664eda2f117b0f"
+      }
+    },
+    "edge": {
+      "directory": "edge-mv3",
+      "manifestVersion": "3.5.4",
+      "manifestSha256": "041d1227a8e58666eca38389aed8e95d1639a76228e610489e88cdaf122fe25e",
+      "fileCount": 16,
+      "files": {
+        "assets/content.mjs": "936e8f020d4e965827f0ec5a7573ee8d596ad4777eba57826ee53795eb9742c3",
+        "assets/content2.mjs": "4fd01132440ab59bc839a16fc7c4f85fb523a6efffecb917341926945a5876cd",
+        "assets/sidepanel-y54B1vLI.css": "d8e4c0cdc5dd47c16d74bcf09d182022e16227a8f753fe3698c515901713cf8d",
+        "background.js": "d6c8b0c73afcdf27c0597b3569920a66522cbe0607b53fd29758120e035cfa38",
+        "chunks/sidepanel-BsUCFV-3.js": "9004f7864cd0ae2e2ddae7392fd50f4c42fe77635e934de0b44ddbb2059032f9",
+        "content-scripts/content.js": "04c8b869d8252de5a4498ebf44aaa080fda69654be8ac4b04fd6c80696a9ed32",
+        "content-scripts/live-web.js": "7752446143ce2f837013d898fe2841924fc50d6b44685d9e9cd70de536c05507",
+        "content-scripts/scorm-accelerator.js": "a570f84963f5180a0210e0fe3a62af5babb3069b2ec490c317263a09194c9eaa",
+        "content-scripts/scorm-clock-main.js": "f32a52583d4923f56af936aa503720a17a0b5a4c63f34f98956142f4567c26e1",
+        "content-scripts/web-fixture.js": "36ee98ff7b8da7fbf09c9bb4e41b9a08e934bc4f98117fa92d2d23f65802087c",
+        "icon-128.png": "d8bc21ce0c747d3543d4216e6ce758dd407d13663a29d423f0a577aa8510bf38",
+        "icon-16.png": "4db8829963a233d00fe21a2b066a76b16bc892e45a5c058bf9b6e37755c36578",
+        "icon-48.png": "0ae18ca10721c4efd33b5271568b50c57b2a8eacaee2ed54286d51b93063fdad",
+        "icon.svg": "f75608f92153e21d98ba9d9b72936ac8ae8594a0bee0d4b3de365513f1dd98df",
+        "manifest.json": "041d1227a8e58666eca38389aed8e95d1639a76228e610489e88cdaf122fe25e",
+        "sidepanel.html": "f7cc2d339d9a0ec7db04fcce17774c778a9e3736ce2f791d1f664eda2f117b0f"
+      }
+    }
+  }
+}
