@@ -421,7 +421,6 @@ async function processRun(): Promise<void> {
           collectCacheWhenFull: state.settings.practiceCollectCacheWhenFull,
           maxAttempts: state.settings.practiceMaxAttempts,
           attemptNumber: 1,
-          webRetryCount: state.settings.webAutoRetryCount,
           scoreHistory: [],
           submitPhase: "idle" as const
         };
@@ -453,6 +452,15 @@ async function processRun(): Promise<void> {
       if (run.practiceAutomation?.enabled) {
         const best = bestQuizScore(document);
         if (best && shouldStopForExistingFullScore(run.practiceAutomation, best)) {
+          if (run.practiceBatch && run.executionEpoch) {
+            const skipped = await runtime<{ nextTarget?: QuizTarget; navigationEpoch?: string; batchCompleted?: boolean }>({ type: "SKIP_COMPLETED_PRACTICE", runId: run.id, executionEpoch: run.executionEpoch, score: best });
+            if (!skipped.ok) throw new Error(skipped.error || "Không thể chuyển sang bài luyện tập tiếp theo.");
+            if (skipped.data?.nextTarget && skipped.data.navigationEpoch) {
+              const latest = await runtime<AppState>({ type: "GET_STATE" });
+              if (latest.data?.run?.executionEpoch === skipped.data.navigationEpoch && latest.data.run.target.id === skipped.data.nextTarget.id && latest.data.run.status === "preparing") location.assign(skipped.data.nextTarget.url);
+            }
+            return;
+          }
           await runtime({ type: "UPDATE_RUN", runId: run.id, executionEpoch: run.executionEpoch, patch: { status: "completed", practiceAutomation: { ...run.practiceAutomation, scoreHistory: [...run.practiceAutomation.scoreHistory, best], submitPhase: "reviewing" }, message: `Bài này đã đạt điểm tối đa ${best.label}; không cần làm lại.` } });
           await runtime({ type: "NOTIFY", title: "Đã đủ điểm", message: `Điểm cao nhất hiện tại là ${best.label}.`, level: "success" });
           return;

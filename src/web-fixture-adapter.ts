@@ -73,8 +73,8 @@ export class FixtureTabWebAdapter implements WebAIAdapter {
     await this.send({ type: "WEB_FIXTURE_NEW_CONVERSATION" });
   }
 
-  async cleanup(): Promise<void> {
-    await this.send({ type: "WEB_FIXTURE_CLEANUP" }).catch(() => undefined);
+  async cleanup(requestId?: string): Promise<void> {
+    await this.send({ type: "WEB_FIXTURE_CLEANUP", requestId }).catch(() => undefined);
   }
 }
 

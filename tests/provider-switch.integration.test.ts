@@ -72,6 +72,38 @@ async function setKey(provider: "gemini_api" | "openai_api" | "anthropic_api", v
   await local.set({ [key]: value });
   await call({ type: "COMPLETE_CREDENTIAL_CHANGE", provider, token });
 }
+function mockWebAnswers(replies: Array<(request: import("../src/web-adapter").AIRequest) => string | Error>, provider: import("../src/types").WebProviderId = "chatgpt_web") {
+  const tnuTab = { id: 7, windowId: 1, url: pageUrl };
+  const aiTab = { id: 8, windowId: 2, url: { chatgpt_web: "https://chatgpt.com/", gemini_web: "https://gemini.google.com/", claude_web: "https://claude.ai/", deepseek_web: "https://chat.deepseek.com/" }[provider] };
+  let conversation = 0;
+  let responseId = "";
+  let current: import("../src/web-adapter").AIRequest;
+  const sent: string[] = [];
+  Object.assign(browser.tabs, {
+    query: vi.fn(async () => [tnuTab, aiTab]),
+    get: vi.fn(async (id: number) => id === 8 ? aiTab : tnuTab),
+    sendMessage: vi.fn(async (id: number, message: { type: string; request?: import("../src/web-adapter").AIRequest; requestId?: string }) => {
+      if (id !== 8) return { ok: true };
+      if (message.type === "WEB_LIVE_STATUS") return { ok: true, status: { providerId: provider, state: "ready", canAutomate: true, supportsImages: true, message: "ready" }, conversationIdentity: "chat-" + conversation, latestResponseIdentity: responseId };
+      if (message.type === "WEB_LIVE_NEW_CONVERSATION") { conversation++; responseId = ""; return { ok: true }; }
+      if (message.type === "WEB_LIVE_PREPARE") { current = message.request!; return { ok: true }; }
+      if (message.type === "WEB_LIVE_SUBMIT") { sent.push(message.requestId!); return { ok: true, dispatched: true }; }
+      if (message.type === "WEB_LIVE_WAIT") {
+        const content = replies.shift()?.(current);
+        if (content instanceof Error) throw content;
+        responseId = "response-" + sent.length;
+        return { ok: true, response: { requestId: current.requestId, questionId: current.questionId, executionEpoch: current.executionEpoch, conversationIdentity: current.conversationIdentity, responseIdentity: responseId, role: "assistant", complete: true, content } };
+      }
+      return { ok: true };
+    })
+  });
+  return { sent, conversation: () => conversation };
+}
+
+function validWebReply(request: import("../src/web-adapter").AIRequest): string {
+  return JSON.stringify({ requestId: request.requestId, questionId: request.questionId, selectedOptionIds: ["option_1"], confidence: .97, reason: "ok", needsHumanReview: false });
+}
+
 const start = () => call({ type: "START_RUN", target, mode: "from_current", memorySourceQuizKeys: [], reviewEveryAnswer: false, knowledgeMaterialIds: [], tnuTabId: 7 });
 const setPending = async (runId: string, executionEpoch: string, decision: import("../src/types").AnswerDecision) => call({ type: "UPDATE_RUN", runId, executionEpoch, patch: { status: "awaiting_user", currentQuestionSnapshot: question, pendingDecision: { question, decision } } }, tnu);
 
@@ -83,6 +115,289 @@ describe("provider switching through background and storage", () => {
     await call({ type: "SCORM_STATUS_UPDATE", status: { frameUrl, detected: true, enabled: true, state: "playing", playbackRate: 8, mediaKind: "audio", currentTime: 2, duration: 20, message: "Đang phát ở 8×.", updatedAt: new Date().toISOString() } }, { url: frameUrl, tab: { id: 7 } } as Browser.runtime.MessageSender);
     const state = await call({ type: "GET_STATE" });
     expect((state.data as import("../src/types").AppState).scormStatus).toMatchObject({ tabId: 7, state: "playing", playbackRate: 8 });
+  });
+  it.each([10, 15, 20, 30, 40, 50])("persists and forwards the selected %sx SCORM rate", async (rate) => {
+    const settings = { scormEnabled: true, scormPlaybackRate: rate, scormAutoNext: true, scormNextDelayMs: 750, scormPauseOnInteraction: true };
+    expect(await call({ type: "SCORM_CONTROL", settings })).toMatchObject({ ok: true, data: { ...settings, frameAcknowledged: true } });
+    expect(await getSettings()).toMatchObject(settings);
+    expect(browser.tabs.sendMessage).toHaveBeenCalledWith(7, { type: "SCORM_APPLY_SETTINGS", settings });
+  });
+  it("reports waiting for a lecture frame without discarding the saved settings", async () => {
+    vi.mocked(browser.tabs.sendMessage).mockRejectedValueOnce(new Error("No receiving end"));
+    const settings = { scormEnabled: true, scormPlaybackRate: 15, scormAutoNext: true, scormNextDelayMs: 750, scormPauseOnInteraction: true };
+    expect(await call({ type: "SCORM_CONTROL", settings })).toMatchObject({ ok: true, data: { ...settings, frameAcknowledged: false } });
+    expect(await getSettings()).toMatchObject(settings);
+  });
+  it("reports waiting when no lecture tab is open", async () => {
+    vi.mocked(browser.tabs.query as (query: { url: string }) => Promise<Browser.tabs.Tab[]>).mockResolvedValueOnce([]);
+    const settings = { scormEnabled: true, scormPlaybackRate: 10, scormAutoNext: false, scormNextDelayMs: 750, scormPauseOnInteraction: true };
+    expect(await call({ type: "SCORM_CONTROL", settings })).toMatchObject({ ok: true, data: { ...settings, frameAcknowledged: false } });
+    expect(browser.tabs.sendMessage).not.toHaveBeenCalled();
+  });
+  it("retries a malformed completed Web response in a verified fresh chat outside full-score mode", async () => {
+    const web = mockWebAnswers([() => "Tree: malformed", validWebReply]);
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    await start();
+    const run = (await getRun())!;
+    expect(run.practiceAutomation).toBeUndefined();
+    const result = await call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+    expect(result.data).toMatchObject({ selectedOptionIds: ["option_1"], executionRequestId: web.sent[0] });
+    expect(web.sent).toHaveLength(2);
+    expect(new Set(web.sent).size).toBe(2);
+    expect(web.conversation()).toBe(2);
+    expect((await getRun())?.activeExecution?.status).toBe("completed");
+  });
+  it.each([false, true])("retries past five failures with no attempt cap (independent=%s)", async independent => {
+    const malformed = Array.from({ length: 7 }, () => () => "malformed JSON");
+    const web = mockWebAnswers([...(independent ? [validWebReply] : []), ...malformed, validWebReply]);
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    // An old persisted limit must not affect the new policy.
+    await call({ type: "SAVE_SETTINGS", settings: { ...await getSettings(), practiceFullScoreEnabled: !independent, ...{ webAutoRetryCount: 0 } } });
+    await start();
+    const run = (await getRun())!;
+    if (independent) {
+      const answer = await call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+      await setPending(run.id, run.executionEpoch!, answer.data as import("../src/types").AnswerDecision);
+    }
+    vi.useFakeTimers();
+    try {
+      const result = independent ? call({ type: "VERIFY_QUESTION" }) : call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+      await vi.waitFor(async () => expect((await getRun())?.message).toContain("1 sau"));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect((await result).data).toMatchObject({ selectedOptionIds: ["option_1"], ...(independent ? { verification: { status: "agreed" } } : {}) });
+      expect(web.sent).toHaveLength(independent ? 9 : 8);
+      expect(new Set(web.sent).size).toBe(web.sent.length);
+      expect(web.conversation()).toBe(independent ? 9 : 8);
+    } finally { vi.useRealTimers(); }
+  });
+  it("stops an unlimited retry loop during a long provider cooldown", async () => {
+    const web = mockWebAnswers([validWebReply, () => "Rate limit. Try again in 10 minutes.", validWebReply]);
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    await start();
+    const run = (await getRun())!;
+    const answer = await call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+    await setPending(run.id, run.executionEpoch!, answer.data as import("../src/types").AnswerDecision);
+    vi.useFakeTimers();
+    try {
+      const result = call({ type: "VERIFY_QUESTION" });
+      const rejection = expect(result).rejects.toThrow();
+      await vi.waitFor(async () => expect((await getRun())?.message).toContain("600"));
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect((await getRun())?.message).toContain("570");
+      expect(web.sent).toHaveLength(2);
+      await call({ type: "STOP_RUN" });
+      await rejection;
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(web.sent).toHaveLength(2);
+      expect(web.conversation()).toBe(2);
+      expect((await getRun())?.status).toBe("paused");
+      expect((await getRun())?.webUnknownRequestId).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+  it("honors a provider cooldown longer than the former two-minute cap", async () => {
+    const web = mockWebAnswers([() => "Rate limit. Try again in 10 minutes.", validWebReply]);
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    await start();
+    const run = (await getRun())!;
+    vi.useFakeTimers();
+    try {
+      const result = call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+      await vi.waitFor(async () => expect((await getRun())?.message).toContain("600"));
+      await vi.advanceTimersByTimeAsync(599_000);
+      expect(web.sent).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect((await result).data).toMatchObject({ selectedOptionIds: ["option_1"] });
+      expect(web.sent).toHaveLength(2);
+      expect(web.conversation()).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+  it.each([
+    { label: "from_start", mode: "from_start", kind: "practice", dryRunLimit: undefined, full: false, batch: false },
+    { label: "dry run", mode: "from_current", kind: "practice", dryRunLimit: 1, full: false, batch: false },
+    { label: "graded", mode: "from_current", kind: "graded", dryRunLimit: undefined, full: false, batch: false },
+    { label: "full score", mode: "from_start", kind: "practice", dryRunLimit: undefined, full: true, batch: false },
+    { label: "batch", mode: "from_start", kind: "practice", dryRunLimit: undefined, full: true, batch: true }
+  ] as const)("retries on $label without changing the run mode", async ({ mode, kind, dryRunLimit, full, batch }) => {
+    const web = mockWebAnswers([() => "malformed JSON", validWebReply]);
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    await call({ type: "SAVE_SETTINGS", settings: { ...await getSettings(), practiceFullScoreEnabled: full } });
+    const selected = { ...target, assessmentKind: kind };
+    await call({ type: "START_RUN", target: selected, mode, memorySourceQuizKeys: [], reviewEveryAnswer: kind === "graded", knowledgeMaterialIds: [], tnuTabId: 7, dryRunLimit,
+      ...(batch ? { batchTargets: [selected, { ...selected, id: "1:124", url: "https://tnu.aum.edu.vn/mod/quiz/view.php?id=124" }] } : {}) });
+    const run = (await getRun())!;
+    vi.useFakeTimers();
+    try {
+      const result = call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+      await vi.waitFor(async () => expect((await getRun())?.message).toContain("1 sau"));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect((await result).data).toMatchObject({ selectedOptionIds: ["option_1"], executionRequestId: web.sent[0] });
+      expect(web.sent).toHaveLength(2);
+      expect(web.conversation()).toBe(2);
+      expect(await getRun()).toMatchObject({ mode, target: selected, activeExecution: { status: "completed" } });
+    } finally { vi.useRealTimers(); }
+  });
+  it.each(["chatgpt_web", "gemini_web", "claude_web", "deepseek_web"] as const)("retries independent verification on %s with a fresh chat and request ID", async (provider) => {
+    const web = mockWebAnswers([validWebReply, () => "broken tree", validWebReply], provider);
+    await call({ type: "SWITCH_PROVIDER", provider });
+    await start();
+    const run = (await getRun())!;
+    const answer = await call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+    await setPending(run.id, run.executionEpoch!, answer.data as import("../src/types").AnswerDecision);
+    const verified = await call({ type: "VERIFY_QUESTION" });
+    expect(verified.data).toMatchObject({ selectedOptionIds: ["option_1"], verification: { status: "agreed" }, executionRequestId: web.sent[1] });
+    expect(new Set(web.sent).size).toBe(3);
+    expect(web.conversation()).toBe(3);
+    expect(await getRun()).toMatchObject({ status: "awaiting_user", activeExecution: { status: "completed" }, webCompletedCount: 1 });
+  });
+  it("does not leave a failed verification stuck in waiting; allows the next verification", async () => {
+    const web = mockWebAnswers([validWebReply, () => "Daily quota exhausted. Upgrade your plan.", validWebReply]);
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    await start();
+    const run = (await getRun())!;
+    const answer = await call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+    await setPending(run.id, run.executionEpoch!, answer.data as import("../src/types").AnswerDecision);
+    await expect(call({ type: "VERIFY_QUESTION" })).rejects.toThrow(/quota/);
+    expect(await getRun()).toMatchObject({ status: "awaiting_user", pendingDecision: { decision: answer.data } });
+    expect((await getRun())?.activeExecution).toBeUndefined();
+    expect(web.sent).toHaveLength(2);
+    expect((await call({ type: "VERIFY_QUESTION" })).data).toMatchObject({ verification: { status: "agreed" } });
+  });
+  it("waits before retrying an independent verification rate limit", async () => {
+    const web = mockWebAnswers([validWebReply, () => "Too many requests. Try again in 45 seconds.", validWebReply]);
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    await start();
+    const run = (await getRun())!;
+    const answer = await call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+    await setPending(run.id, run.executionEpoch!, answer.data as import("../src/types").AnswerDecision);
+    vi.useFakeTimers();
+    try {
+      const result = call({ type: "VERIFY_QUESTION" });
+      await vi.waitFor(async () => expect((await getRun())?.message).toContain("45"));
+      expect(web.sent).toHaveLength(2);
+      expect(web.conversation()).toBe(2);
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect((await result).data).toMatchObject({ verification: { status: "agreed" } });
+      expect(web.conversation()).toBe(2);
+      expect(new Set(web.sent).size).toBe(3);
+    } finally { vi.useRealTimers(); }
+  });
+  it.each([false, true])("rotates an unknown request after recovery fails (independent=%s)", async independent => {
+    const web = mockWebAnswers([...(independent ? [validWebReply] : []), () => new Error("transport timeout"), validWebReply]);
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    await start();
+    const run = (await getRun())!;
+    if (independent) {
+      const answer = await call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+      await setPending(run.id, run.executionEpoch!, answer.data as import("../src/types").AnswerDecision);
+    }
+    vi.useFakeTimers();
+    try {
+      const result = independent ? call({ type: "VERIFY_QUESTION" }) : call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+      await vi.waitFor(async () => expect((await getRun())?.message).toContain("1 sau"));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect((await result).data).toMatchObject({ selectedOptionIds: ["option_1"], ...(independent ? { verification: { status: "agreed" } } : {}) });
+      expect(web.sent).toHaveLength(independent ? 3 : 2);
+      expect(new Set(web.sent).size).toBe(web.sent.length);
+      expect(web.conversation()).toBe(independent ? 3 : 2);
+      expect((await getRun())?.activeExecution?.status).toBe("completed");
+      expect((await getRun())?.webUnknownRequestId).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+  it("uses a correlated recovered answer without sending again", async () => {
+    const web = mockWebAnswers([() => new Error("transport timeout")]);
+    const bridge = vi.mocked(browser.tabs.sendMessage).getMockImplementation()!;
+    let old: import("../src/web-adapter").AIRequest;
+    vi.mocked(browser.tabs.sendMessage).mockImplementation(async (id, message) => {
+      const req = message as { type: string; request?: import("../src/web-adapter").AIRequest };
+      if (req.type === "WEB_LIVE_PREPARE") old = req.request!;
+      if (req.type === "WEB_LIVE_RECOVER") return { ok: true, response: { ...old, responseIdentity: "late-valid", role: "assistant", complete: true, content: validWebReply(old) } };
+      return Reflect.apply(bridge, browser.tabs, [id, message]);
+    });
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    await start();
+    const run = (await getRun())!;
+    expect((await call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu)).data).toMatchObject({ selectedOptionIds: ["option_1"], executionRequestId: web.sent[0] });
+    expect(web.sent).toHaveLength(1);
+    expect(web.conversation()).toBe(1);
+  });
+  it("retries unverified new chat creation and preparation without submitting prematurely", async () => {
+    const web = mockWebAnswers([() => new Error("timeout"), validWebReply]);
+    const bridge = vi.mocked(browser.tabs.sendMessage).getMockImplementation()!;
+    let failChat = true, failInput = true;
+    vi.mocked(browser.tabs.sendMessage).mockImplementation(async (id, message) => {
+      const type = (message as { type: string }).type;
+      if (web.sent.length && type === "WEB_LIVE_NEW_CONVERSATION" && failChat) { failChat = false; return { ok: true }; }
+      if (web.sent.length && type === "WEB_LIVE_PREPARE" && failInput) { failInput = false; return { ok: false, error: "editor temporarily unavailable" }; }
+      return Reflect.apply(bridge, browser.tabs, [id, message]);
+    });
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    await start();
+    const run = (await getRun())!;
+    vi.useFakeTimers();
+    try {
+      const result = call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+      await vi.waitFor(async () => expect((await getRun())?.message).toContain("1 sau"));
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect((await result).data).toMatchObject({ selectedOptionIds: ["option_1"] });
+      expect(web.sent).toHaveLength(2);
+      expect(web.conversation()).toBe(3);
+    } finally { vi.useRealTimers(); }
+  });
+  it("stops during timeout recovery without opening a new conversation", async () => {
+    const web = mockWebAnswers([() => new Error("timeout"), validWebReply]);
+    const bridge = vi.mocked(browser.tabs.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.tabs.sendMessage).mockImplementation(async (id, message) => {
+      if ((message as { type: string }).type === "WEB_LIVE_RECOVER") return new Promise(() => {});
+      return Reflect.apply(bridge, browser.tabs, [id, message]);
+    });
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    await start();
+    const run = (await getRun())!;
+    vi.useFakeTimers();
+    try {
+      const result = call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+      const rejected = expect(result).rejects.toThrow();
+      await vi.waitFor(() => expect(browser.tabs.sendMessage).toHaveBeenCalledWith(8, expect.objectContaining({ type: "WEB_LIVE_RECOVER" })));
+      await call({ type: "STOP_RUN" });
+      await vi.advanceTimersByTimeAsync(20_000);
+      await rejected;
+      expect(web.sent).toHaveLength(1);
+      expect(web.conversation()).toBe(1);
+      expect((await getRun())?.status).toBe("paused");
+    } finally { vi.useRealTimers(); }
+  });
+  it("waits for a temporary rate limit and retries the same chat with a fresh request ID", async () => {
+    const web = mockWebAnswers([() => "Messages too frequent. Try again later.", validWebReply]);
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    await start();
+    const run = (await getRun())!;
+    vi.useFakeTimers();
+    try {
+      const result = call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu);
+      await vi.waitFor(async () => expect((await getRun())?.activeExecution?.status).toBe("waiting"));
+      await vi.waitFor(async () => expect((await getRun())?.message).toContain("30"));
+      const retrying = (await getRun())!;
+      expect(retrying.webRetryProgress).toMatchObject({ attempt: 1, executionEpoch: run.executionEpoch, requestId: retrying.activeExecution?.requestId });
+      expect(retrying.webRetryProgress!.retryAt - Date.now()).toBeGreaterThan(28_000);
+      expect(web.sent).toHaveLength(1);
+      expect(web.conversation()).toBe(1);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect((await result).data).toMatchObject({ selectedOptionIds: ["option_1"] });
+      expect((await getRun())?.webRetryProgress).toBeUndefined();
+      expect(web.sent).toHaveLength(2);
+      expect(new Set(web.sent).size).toBe(2);
+      expect(web.conversation()).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+  it("stops on a provider quota without attempting a new chat", async () => {
+    const web = mockWebAnswers([() => "Daily quota exhausted. Upgrade your plan."]);
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    await start();
+    const run = (await getRun())!;
+    await expect(call({ type: "ANSWER_QUESTION", runId: run.id, executionEpoch: run.executionEpoch!, question }, tnu)).rejects.toThrow(/quota/);
+    expect(web.sent).toHaveLength(1);
+    expect(web.conversation()).toBe(1);
+    expect((await getRun())?.status).toBe("paused");
   });
   it("keeps credentials out of TNU state and prevents TNU from changing keys", async () => {
     await setKey("openai_api", "isolated-secret");
@@ -338,10 +653,10 @@ describe("provider switching through background and storage", () => {
     expect(await getAnswerMemory()).toHaveLength(1);
   });
   it("loops a full-score practice through review cache and stops at the maximum score", async () => {
-    await call({ type: "SAVE_SETTINGS", settings: { ...await getSettings(), practiceFullScoreEnabled: true, practiceAutoSubmit: true, practiceMaxAttempts: 3, webAutoRetryCount: 2 } });
+    await call({ type: "SAVE_SETTINGS", settings: { ...await getSettings(), practiceFullScoreEnabled: true, practiceAutoSubmit: true, practiceMaxAttempts: 3 } });
     await start();
     const first = (await getRun())!;
-    expect(first.practiceAutomation).toMatchObject({ enabled: true, autoSubmit: true, attemptNumber: 1, maxAttempts: 3, webRetryCount: 2 });
+    expect(first.practiceAutomation).toMatchObject({ enabled: true, autoSubmit: true, attemptNumber: 1, maxAttempts: 3 });
     const reviewUrl = "https://tnu.aum.edu.vn/mod/quiz/review.php?attempt=21&cmid=123";
     const entry = makeMemoryEntry(target, question, ["4"], reviewUrl);
     const retry = await call({ type: "SAVE_REVIEW_ANSWERS", runId: first.id, executionEpoch: first.executionEpoch!, target, entries: [entry], sourceUrl: reviewUrl, reviewComplete: true, score: { earned: 9, maximum: 10, full: false, label: "9/10" } }, { url: reviewUrl, tab: { id: 7 } } as Browser.runtime.MessageSender);
@@ -358,20 +673,20 @@ describe("provider switching through background and storage", () => {
   it("applies saved full-score and auto-submit settings to an active practice run", async () => {
     await start();
     expect((await getRun())?.practiceAutomation).toBeUndefined();
-    await call({ type: "SAVE_SETTINGS", settings: { ...await getSettings(), practiceFullScoreEnabled: true, practiceAutoSubmit: true, practiceMaxAttempts: 7, webAutoRetryCount: 3 } });
+    await call({ type: "SAVE_SETTINGS", settings: { ...await getSettings(), practiceFullScoreEnabled: true, practiceAutoSubmit: true, practiceMaxAttempts: 7 } });
     expect(await getRun()).toMatchObject({
-      practiceAutomation: { enabled: true, autoSubmit: true, attemptNumber: 1, maxAttempts: 7, webRetryCount: 3, submitPhase: "idle" },
-      settingsSnapshot: { practiceFullScoreEnabled: true, practiceAutoSubmit: true, practiceMaxAttempts: 7, webAutoRetryCount: 3 }
+      practiceAutomation: { enabled: true, autoSubmit: true, attemptNumber: 1, maxAttempts: 7, submitPhase: "idle" },
+      settingsSnapshot: { practiceFullScoreEnabled: true, practiceAutoSubmit: true, practiceMaxAttempts: 7 }
     });
   });
   it("enables full-score auto-submit for a multi-practice batch", async () => {
     const secondTarget = { ...target, id: "1:124", url: "https://tnu.aum.edu.vn/mod/quiz/view.php?id=124", name: "Bài 2" };
-    await call({ type: "SAVE_SETTINGS", settings: { ...await getSettings(), practiceFullScoreEnabled: true, practiceAutoSubmit: true, practiceMaxAttempts: 4, webAutoRetryCount: 2 } });
+    await call({ type: "SAVE_SETTINGS", settings: { ...await getSettings(), practiceFullScoreEnabled: true, practiceAutoSubmit: true, practiceMaxAttempts: 4 } });
     await call({ type: "START_RUN", target, mode: "from_start", memorySourceQuizKeys: [], reviewEveryAnswer: false, knowledgeMaterialIds: [], batchTargets: [target, secondTarget], tnuTabId: 7 });
     const firstRun = (await getRun())!;
     expect(firstRun).toMatchObject({
       practiceBatch: { currentIndex: 0, targets: [target, secondTarget] },
-      practiceAutomation: { enabled: true, autoSubmit: true, attemptNumber: 1, maxAttempts: 4, webRetryCount: 2, submitPhase: "idle" }
+      practiceAutomation: { enabled: true, autoSubmit: true, attemptNumber: 1, maxAttempts: 4, submitPhase: "idle" }
     });
     const firstReview = "https://tnu.aum.edu.vn/mod/quiz/review.php?attempt=31&cmid=123";
     const firstEntry = makeMemoryEntry(target, question, ["4"], firstReview);
@@ -383,6 +698,64 @@ describe("provider switching through background and storage", () => {
     const secondEntry = makeMemoryEntry(secondTarget, question, ["4"], secondReview);
     await call({ type: "SAVE_REVIEW_ANSWERS", runId: secondRun.id, executionEpoch: secondRun.executionEpoch!, target: secondTarget, entries: [secondEntry], sourceUrl: secondReview, reviewComplete: true, score: { earned: 10, maximum: 10, full: true, label: "10/10" } }, { url: secondReview, tab: { id: 7 } } as Browser.runtime.MessageSender);
     expect(await getRun()).toMatchObject({ status: "completed", target: secondTarget, practiceBatch: { currentIndex: 1 }, practiceAutomation: { scoreHistory: [{ full: true }] } });
+  });
+  it.each([false, true])("runs A to B and back to A with isolated course sources (full score=%s)", async (full) => {
+    const web = mockWebAnswers([validWebReply, validWebReply]);
+    const second = { ...target, id: "2:124", courseId: "2", courseName: "Course B", name: "B1", url: "https://tnu.aum.edu.vn/mod/quiz/view.php?id=124" };
+    const third = { ...target, id: "1:125", name: "A2", url: "https://tnu.aum.edu.vn/mod/quiz/view.php?id=125" };
+    const oldFirst = { ...target, id: "1:120", url: "https://tnu.aum.edu.vn/mod/quiz/view.php?id=120" };
+    const extraSecond = { ...second, id: "2:126", url: "https://tnu.aum.edu.vn/mod/quiz/view.php?id=126" };
+    const aCache = makeMemoryEntry(oldFirst, question, ["4"], "https://tnu.aum.edu.vn/mod/quiz/review.php?attempt=10&cmid=120")!;
+    const bCache = makeMemoryEntry(second, question, ["4"], "https://tnu.aum.edu.vn/mod/quiz/review.php?attempt=11&cmid=124")!;
+    const extraCache = makeMemoryEntry(extraSecond, question, ["3"], "https://tnu.aum.edu.vn/mod/quiz/review.php?attempt=15&cmid=126")!;
+    const makeIndex = (courseId: string, materialId: string, text: string) => ({ courseId, courseName: courseId, indexedAt: "now", materials: [], failedMaterials: [], chunks: [{ id: materialId, courseId, materialId, materialName: materialId, materialUrl: "https://tnu.aum.edu.vn/doc.pdf", week: "1", kind: "slide", text }] });
+    await local.set({ answerMemory: [aCache, bCache, extraCache], knowledgeIndexes: { "1": makeIndex("1", "doc-a", "addition 2+2 course A material"), "2": makeIndex("2", "doc-b", "addition 2+2 course B material") } });
+    await call({ type: "SWITCH_PROVIDER", provider: "chatgpt_web" });
+    await call({ type: "SAVE_SETTINGS", settings: { ...await getSettings(), cacheMode: "ai", useCourseKnowledgeForAnswers: true, practiceFullScoreEnabled: full, manualRotationEvery: 0 } });
+    await call({ type: "START_RUN", target, mode: "from_start", memorySourceQuizKeys: [aCache.quizKey], reviewEveryAnswer: false, knowledgeMaterialIds: ["doc-a"], batchTargets: [target, second, third], tnuTabId: 7 });
+    const first = (await getRun())!;
+    expect(first).toMatchObject({ memorySourceQuizKeys: [aCache.quizKey], knowledgeMaterialIds: ["doc-a"] });
+    const score = { earned: 10, maximum: 10, full: true, label: "10/10" };
+    const review = async (run: typeof first, chosen: QuizTarget, cmid: number) => {
+      const url = `https://tnu.aum.edu.vn/mod/quiz/review.php?attempt=${cmid}&cmid=${cmid}`;
+      return call({ type: "SAVE_REVIEW_ANSWERS", runId: run.id, executionEpoch: run.executionEpoch!, target: chosen, entries: [makeMemoryEntry(chosen, question, ["4"], url)!], sourceUrl: url, reviewComplete: true, score }, { url, tab: { id: 7 } } as Browser.runtime.MessageSender);
+    };
+    const firstMove = await review(first, target, 123);
+    const mid = (await getRun())!;
+    expect(firstMove.data).toMatchObject({ nextTarget: second, navigationEpoch: mid.executionEpoch });
+    expect(mid.executionEpoch).not.toBe(first.executionEpoch);
+    expect(mid).toMatchObject({ target: second, practiceBatch: { currentIndex: 1 }, memorySourceQuizKeys: [bCache.quizKey], knowledgeMaterialIds: ["doc-b"], webNewChatRequired: true, status: "preparing" });
+    const secondAnswer = await call({ type: "ANSWER_QUESTION", runId: mid.id, executionEpoch: mid.executionEpoch!, question: { ...question, prompt: "addition 2+2?" } }, { url: "https://tnu.aum.edu.vn/mod/quiz/attempt.php?attempt=12&cmid=124", tab: { id: 7 } } as Browser.runtime.MessageSender);
+    expect(secondAnswer.data).toMatchObject({ selectedOptionIds: ["option_1"] });
+    expect(web.conversation()).toBe(2);
+    const prepareCalls = vi.mocked(browser.tabs.sendMessage).mock.calls.filter(args => (args[1] as { type?: string })?.type === "WEB_LIVE_PREPARE");
+    const prompt = (prepareCalls.at(-1)?.[1] as {request: {prompt: string}}).request.prompt;
+    expect(prompt).toContain("course B material");
+    expect(prompt).not.toContain("course A material");
+    expect((await getRun())?.webNewChatRequired).toBe(false);
+    const secondMove = await review(mid, second, 124);
+    const last = (await getRun())!;
+    expect(secondMove.data).toMatchObject({ nextTarget: third, navigationEpoch: last.executionEpoch });
+    expect(last).toMatchObject({ target: third, memorySourceQuizKeys: [aCache.quizKey, "1:cmid:123"], knowledgeMaterialIds: ["doc-a"], webNewChatRequired: true, practiceBatch: { currentIndex: 2 } });
+    expect(last.activeExecution).toBeUndefined();
+    expect(last.webCompletedResponse).toBeUndefined();
+    expect((await review(last, third, 125)).data).toMatchObject({ batchCompleted: true });
+    expect((await getRun())?.status).toBe("completed");
+  });
+  it("advances past an already-full practice to a different course instead of ending the batch", async () => {
+    const second = { ...target, id: "2:124", courseId: "2", courseName: "Course B", url: "https://tnu.aum.edu.vn/mod/quiz/view.php?id=124" };
+    await call({ type: "SAVE_SETTINGS", settings: { ...await getSettings(), practiceFullScoreEnabled: true, practiceCollectCacheWhenFull: false } });
+    await call({ type: "START_RUN", target, mode: "from_start", memorySourceQuizKeys: [], reviewEveryAnswer: false, knowledgeMaterialIds: [], batchTargets: [target, second], tnuTabId: 7 });
+    const first = (await getRun())!;
+    const score = { earned: 10, maximum: 10, full: true, label: "10/10" };
+    const skipped = await call({ type: "SKIP_COMPLETED_PRACTICE", runId: first.id, executionEpoch: first.executionEpoch!, score }, { url: target.url, tab: { id: 7 } } as Browser.runtime.MessageSender);
+    const next = (await getRun())!;
+    expect(skipped.data).toMatchObject({ nextTarget: second, navigationEpoch: next.executionEpoch });
+    expect(next).toMatchObject({ target: second, status: "preparing", practiceBatch: { currentIndex: 1 } });
+    await expect(call({ type: "SKIP_COMPLETED_PRACTICE", runId: first.id, executionEpoch: first.executionEpoch!, score }, { url: target.url, tab: { id: 7 } } as Browser.runtime.MessageSender)).rejects.toThrow();
+    const last = await call({ type: "SKIP_COMPLETED_PRACTICE", runId: next.id, executionEpoch: next.executionEpoch!, score }, { url: second.url, tab: { id: 7 } } as Browser.runtime.MessageSender);
+    expect(last.data).toMatchObject({ batchCompleted: true });
+    expect((await getRun())?.status).toBe("completed");
   });
   it("pauses instead of blindly retrying when a non-perfect review exposes no correct answers", async () => {
     await call({ type: "SAVE_SETTINGS", settings: { ...await getSettings(), practiceFullScoreEnabled: true, practiceAutoSubmit: true, practiceMaxAttempts: 3 } });

@@ -166,7 +166,7 @@ export default defineContentScript({
         return false;
       }
       if (message.type === "WEB_FIXTURE_CLEANUP") {
-        prepared = undefined;
+        if (!message.requestId || prepared?.requestId === message.requestId) prepared = undefined;
         sendResponse({ ok: true });
         return false;
       }

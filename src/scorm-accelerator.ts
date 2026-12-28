@@ -2,12 +2,29 @@ import type { AppSettings } from "./types";
 
 export type ScormSettings = Pick<AppSettings, "scormEnabled" | "scormPlaybackRate" | "scormAutoNext" | "scormNextDelayMs" | "scormPauseOnInteraction">;
 
-export const SCORM_RATES = [1, 1.5, 2, 3, 4, 6, 8] as const;
+export type ScormControlResult = ScormSettings & { frameAcknowledged: boolean };
+
+export const SCORM_RATES = [1, 1.5, 2, 3, 4, 6, 8, 10, 15, 20, 30, 40, 50] as const;
+export const SCORM_MAX_NATIVE_RATE = 16;
+export const SCORM_MAX_TIMELINE_RATE = 50;
+
+export function isScormRate(value: unknown): value is (typeof SCORM_RATES)[number] {
+  return SCORM_RATES.includes(value as (typeof SCORM_RATES)[number]);
+}
+
+// Chromium media elements reject playback rates above 16x. The timeline has its own limit.
+export function effectiveScormRate(rate: number): number {
+  return Math.min(rate, SCORM_MAX_NATIVE_RATE);
+}
+
+export function effectiveScormTimelineRate(rate: number): number {
+  return isScormRate(rate) && rate <= SCORM_MAX_TIMELINE_RATE ? rate : 1;
+}
 
 export function normalizeScormSettings(value: ScormSettings): ScormSettings {
   return {
     scormEnabled: value.scormEnabled === true,
-    scormPlaybackRate: SCORM_RATES.includes(value.scormPlaybackRate as (typeof SCORM_RATES)[number]) ? value.scormPlaybackRate : 1,
+    scormPlaybackRate: isScormRate(value.scormPlaybackRate) ? value.scormPlaybackRate : 1,
     scormAutoNext: value.scormAutoNext !== false,
     scormNextDelayMs: Number.isFinite(value.scormNextDelayMs) ? Math.max(0, Math.min(10_000, value.scormNextDelayMs)) : 750,
     scormPauseOnInteraction: value.scormPauseOnInteraction !== false
@@ -16,8 +33,9 @@ export function normalizeScormSettings(value: ScormSettings): ScormSettings {
 
 export function applyScormRate(media: HTMLMediaElement, rate: number): void {
   if (!Number.isFinite(rate) || rate <= 0) return;
-  media.defaultPlaybackRate = rate;
-  media.playbackRate = rate;
+  const effectiveRate = effectiveScormRate(rate);
+  media.defaultPlaybackRate = effectiveRate;
+  media.playbackRate = effectiveRate;
   if ("preservesPitch" in media) media.preservesPitch = true;
 }
 

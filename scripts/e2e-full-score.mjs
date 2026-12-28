@@ -60,7 +60,7 @@ try {
     await call({ type: "SELECT_PROVIDER_MODEL", provider: "openai_api", model: "fixture-model" });
     await call({ type: "SWITCH_PROVIDER", provider: "openai_api" });
     const state = await call({ type: "GET_STATE" });
-    await call({ type: "SAVE_SETTINGS", settings: { ...state.settings, delayMs: 0, notificationsEnabled: false, practiceFullScoreEnabled: true, practiceAutoSubmit: true, practiceMaxAttempts: 3, webAutoRetryCount: 1 } });
+    await call({ type: "SAVE_SETTINGS", settings: { ...state.settings, delayMs: 0, notificationsEnabled: false, practiceFullScoreEnabled: true, practiceAutoSubmit: true, practiceMaxAttempts: 3 } });
     const target = { id: "1:123", url: "https://tnu.aum.edu.vn/mod/quiz/view.php?id=123", courseId: "1", courseName: "Fixture", category: "", week: "1", name: "Bài luyện tập fixture", assessmentKind: "practice", source: "manual" };
     const [tnu] = await chrome.tabs.query({ url: "https://tnu.aum.edu.vn/*" });
     await call({ type: "START_RUN", target, mode: "from_start", memorySourceQuizKeys: [], reviewEveryAnswer: false, knowledgeMaterialIds: [], tnuTabId: tnu.id });

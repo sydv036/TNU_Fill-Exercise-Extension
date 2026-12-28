@@ -9,7 +9,6 @@ const automation: PracticeAutomationState = {
   collectCacheWhenFull: false,
   maxAttempts: 5,
   attemptNumber: 1,
-  webRetryCount: 2,
   scoreHistory: [],
   submitPhase: "reviewing"
 };

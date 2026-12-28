@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { findCorrelatedLiveResponse, findLiveEditor, findLiveSendButton, findNewChatControl, isLiveGenerating, liveAssistantMessages, liveResponseText, liveUserMessageCount } from "../src/live-web-dom";
+import { findLiveProviderFailures, findLiveStopButton, findCorrelatedLiveResponse, findLiveEditor, findLiveSendButton, findNewChatControl, isLiveGenerating, liveAssistantMessages, liveResponseText, liveUserMessageCount } from "../src/live-web-dom";
 
 function visible(element: Element): void {
   Object.defineProperty(element, "getClientRects", { configurable: true, value: () => [{ width: 1, height: 1 }] });
@@ -50,6 +50,15 @@ describe("live AI Web DOM profiles", () => {
     expect(result?.content).toContain('"selectedOptionIds":["option_1"]');
   });
 
+  it("reads raw JSON metadata from a source/tree viewer and ignores a user-authored JSON object", () => {
+    const raw = JSON.stringify({ requestId: "r-tree", questionId: "q-tree", selectedOptionIds: ["option_1"], confidence: .9, reason: "ok", needsHumanReview: false });
+    const user = document.createElement("article"); user.dataset.turn = "user"; user.textContent = raw; document.body.append(user);
+    expect(findCorrelatedLiveResponse("chatgpt_web", "r-tree", "q-tree")).toBeUndefined();
+    const assistant = document.createElement("article"); assistant.dataset.turn = "assistant";
+    const tree = document.createElement("div"); tree.dataset.rawJson = raw; tree.textContent = "Tree  Source"; assistant.append(tree); document.body.append(assistant);
+    expect(findCorrelatedLiveResponse("chatgpt_web", "r-tree", "q-tree")?.content).toBe(raw);
+  });
+
   it("does not mistake the JSON schema in the user prompt for a response", () => {
     const requestId = "r-schema-only";
     document.body.innerHTML = `<main><div>Request ID: ${requestId}<br>Question ID: q-1<br>{"requestId":"...","questionId":"...","selectedOptionIds":["option_0"],"confidence":0.8,"needsHumanReview":false}</div></main>`;
@@ -88,6 +97,23 @@ describe("live AI Web DOM profiles", () => {
     expect(findCorrelatedLiveResponse("deepseek_web", requestId, "q-deepseek")?.content).toContain('"selectedOptionIds":["option_1"]');
   });
 
+  it("does not mistake the send control in a clean DeepSeek chat for Stop", () => {
+    document.body.innerHTML = '<a aria-label="New chat" href="/">New chat</a><textarea placeholder="DeepSeek"></textarea><div role="button" class="ds-button ds-button--primary ds-button--filled ds-button--circle"></div>';
+    document.querySelectorAll("*").forEach(visible);
+    expect(findNewChatControl("deepseek_web")).toBeTruthy();
+    expect(isLiveGenerating("deepseek_web")).toBe(false);
+  });
+  it("detects the exact role-less DeepSeek frequency error without treating the user prompt as a notice", () => {
+    document.body.innerHTML = '<main><div class="ds-message"><div class="ds-collapsible-text"><span>Messages too frequent. Try again later.</span></div></div><div class="ds-message"><div class="error-text">Messages too frequent. Try again later.</div></div><div hidden><span>Too many requests.</span></div></main><textarea placeholder="DeepSeek"></textarea><div role="button" class="ds-button--primary ds-button--filled ds-button--circle"><svg><path d="M0 0 L4 4"/></svg></div>';
+    document.querySelectorAll("*").forEach(visible);
+    const notices = findLiveProviderFailures("deepseek_web");
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ text: "Messages too frequent. Try again later.", inline: true });
+    expect(findLiveStopButton("deepseek_web")).toBeUndefined();
+    expect(isLiveGenerating("deepseek_web")).toBe(false);
+    document.querySelector('[role="button"]')!.setAttribute("aria-label", "Stop generating");
+    expect(findLiveStopButton("deepseek_web")).toBeTruthy();
+  });
   it("does not accept an incomplete DeepSeek JSON stream", () => {
     const requestId = "deepseek-stream";
     document.body.innerHTML = `<div class="ds-message"><div class="ds-assistant-message-main-content">{"requestId":"${requestId}","questionId":"q-stream","selectedOptionIds":["option_2"]</div></div>`;

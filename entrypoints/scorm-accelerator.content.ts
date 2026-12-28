@@ -1,4 +1,4 @@
-import { applyScormRate, findScormNextButton, hasBlockingScormInteraction, normalizeScormSettings, type ScormSettings } from "../src/scorm-accelerator";
+import { applyScormRate, effectiveScormRate, effectiveScormTimelineRate, findScormNextButton, hasBlockingScormInteraction, normalizeScormSettings, type ScormSettings } from "../src/scorm-accelerator";
 import type { AppState, RuntimeMessage, RuntimeResponse, ScormStatus } from "../src/types";
 
 let settings: ScormSettings = { scormEnabled: false, scormPlaybackRate: 8, scormAutoNext: true, scormNextDelayMs: 750, scormPauseOnInteraction: true };
@@ -9,20 +9,33 @@ let lastReportAt = 0;
 const bound = new WeakSet<HTMLMediaElement>();
 const CLOCK_EVENT = "tnu-scorm-clock-settings";
 const CLOCK_RATE_ATTRIBUTE = "data-tnu-scorm-clock-rate";
+const CLOCK_APPLIED_ATTRIBUTE = "data-tnu-scorm-clock-applied";
 
 function applyPlayerClock(): void {
-  const rate = settings.scormEnabled ? settings.scormPlaybackRate : 1;
+  const rate = settings.scormEnabled ? effectiveScormTimelineRate(settings.scormPlaybackRate) : 1;
+  if (document.documentElement?.getAttribute(CLOCK_RATE_ATTRIBUTE) === String(rate) && document.documentElement?.getAttribute(CLOCK_APPLIED_ATTRIBUTE) === String(rate)) return;
   document.documentElement?.setAttribute(CLOCK_RATE_ATTRIBUTE, String(rate));
   document.dispatchEvent(new Event(CLOCK_EVENT));
+}
+
+function appliedTimelineRate(): number | undefined {
+  const raw = document.documentElement?.getAttribute(CLOCK_APPLIED_ATTRIBUTE);
+  const rate = Number(raw);
+  return Number.isFinite(rate) && rate > 0 ? rate : undefined;
+}
+
+function playbackDescription(media?: HTMLMediaElement): string {
+  const timeline = appliedTimelineRate();
+  return `Timeline ${timeline === undefined ? "đang chờ xác nhận" : `${timeline}×`}${media ? `; media ${media.playbackRate}×` : ""}.`;
 }
 
 async function runtime<T = unknown>(message: RuntimeMessage): Promise<RuntimeResponse<T>> {
   return browser.runtime.sendMessage(message) as Promise<RuntimeResponse<T>>;
 }
 
-function status(state: ScormStatus["state"], message: string, media = activeMedia): void {
+function status(state: ScormStatus["state"], message: string, media = activeMedia, force = false): void {
   const now = Date.now();
-  if (state === "playing" && now - lastReportAt < 500) return;
+  if (!force && state === "playing" && now - lastReportAt < 500) return;
   lastReportAt = now;
   void runtime({
     type: "SCORM_STATUS_UPDATE",
@@ -31,7 +44,8 @@ function status(state: ScormStatus["state"], message: string, media = activeMedi
       detected: true,
       enabled: settings.scormEnabled,
       state,
-      playbackRate: media?.playbackRate ?? settings.scormPlaybackRate,
+      timelineRate: appliedTimelineRate(),
+      playbackRate: media?.playbackRate ?? (settings.scormEnabled ? effectiveScormRate(settings.scormPlaybackRate) : 1),
       mediaKind: media ? (media instanceof HTMLVideoElement ? "video" : "audio") : undefined,
       currentTime: media && Number.isFinite(media.currentTime) ? media.currentTime : undefined,
       duration: media && Number.isFinite(media.duration) ? media.duration : undefined,
@@ -48,7 +62,9 @@ function cancelNext(): void {
 
 function applyAll(): void {
   applyPlayerClock();
+  let discoveredMedia: HTMLMediaElement | undefined;
   document.querySelectorAll<HTMLMediaElement>("audio, video").forEach((media) => {
+    if (!bound.has(media)) discoveredMedia ??= media;
     bind(media);
     if (settings.scormEnabled) applyScormRate(media, settings.scormPlaybackRate);
     else if (media.playbackRate !== 1 || media.defaultPlaybackRate !== 1) applyScormRate(media, 1);
@@ -56,7 +72,8 @@ function applyAll(): void {
   if (!settings.scormEnabled) {
     cancelNext();
     status("idle", "Tăng tốc đang tắt.");
-  } else if (!document.querySelector("audio, video")) status("waiting", "Chưa tìm thấy audio/video trong slide hiện tại.");
+  } else if (!document.querySelector("audio, video")) status("waiting", `${playbackDescription()} Đang chờ audio/video trong slide hiện tại.`);
+  else if (discoveredMedia && !activeMedia) reportAppliedMedia(discoveredMedia);
 }
 
 function scheduleNext(media: HTMLMediaElement, generation: number): void {
@@ -91,16 +108,16 @@ function bind(media: HTMLMediaElement): void {
     mediaGeneration += 1;
     cancelNext();
     if (settings.scormEnabled) applyScormRate(media, settings.scormPlaybackRate);
-    status("playing", settings.scormEnabled ? `Âm thanh và timeline đang chạy ở ${settings.scormPlaybackRate}×.` : "Đang phát ở tốc độ gốc.", media);
+    status("playing", settings.scormEnabled ? playbackDescription(media) : "Đang phát ở tốc độ gốc.", media);
   });
   media.addEventListener("playing", () => {
     activeMedia = media;
     if (settings.scormEnabled) applyScormRate(media, settings.scormPlaybackRate);
-    status("playing", `Âm thanh và timeline đang chạy ở ${media.playbackRate}×.`, media);
+    status("playing", playbackDescription(media), media);
   });
-  media.addEventListener("timeupdate", () => { if (activeMedia === media) status("playing", `Âm thanh và timeline đang chạy ở ${media.playbackRate}×.`, media); });
+  media.addEventListener("timeupdate", () => { if (activeMedia === media) status("playing", playbackDescription(media), media); });
   media.addEventListener("ratechange", () => {
-    if (settings.scormEnabled && media.playbackRate !== settings.scormPlaybackRate) queueMicrotask(() => applyScormRate(media, settings.scormPlaybackRate));
+    if (settings.scormEnabled && media.playbackRate !== effectiveScormRate(settings.scormPlaybackRate)) queueMicrotask(() => applyScormRate(media, settings.scormPlaybackRate));
   });
   media.addEventListener("pause", () => { if (activeMedia === media && !media.ended) status("paused", "Media đang tạm dừng.", media); });
   media.addEventListener("waiting", () => { if (activeMedia === media) status("waiting", "Media đang chờ tải dữ liệu.", media); });
@@ -108,10 +125,16 @@ function bind(media: HTMLMediaElement): void {
   media.addEventListener("ended", () => { if (activeMedia === media) scheduleNext(media, mediaGeneration); });
 }
 
+function reportAppliedMedia(media: HTMLMediaElement): void {
+  if (media.paused || media.ended) status("paused", `${playbackDescription(media)} Đang chờ media phát.`, media, true);
+  else status("playing", playbackDescription(media), media, true);
+}
+
 function updateSettings(next: ScormSettings): void {
   settings = normalizeScormSettings(next);
   applyAll();
-  if (settings.scormEnabled && activeMedia && !activeMedia.paused) status("playing", `Đã áp dụng ${settings.scormPlaybackRate}×.`, activeMedia);
+  const media = activeMedia?.isConnected ? activeMedia : document.querySelector<HTMLMediaElement>("audio, video");
+  if (settings.scormEnabled && media) reportAppliedMedia(media);
 }
 
 export default defineContentScript({

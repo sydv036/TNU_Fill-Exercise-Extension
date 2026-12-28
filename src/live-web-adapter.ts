@@ -23,7 +23,7 @@ export class LiveTabWebAdapter implements WebAIAdapter {
     const reply = await browser.tabs.sendMessage(this.tabId, message) as LiveReply<T>;
     if (!reply?.ok) {
       const error = new Error(reply?.error || "AI Web content bridge không nhận request.");
-      Object.assign(error, { dispatched: reply?.dispatched === true });
+      if (typeof reply?.dispatched === "boolean") Object.assign(error, { dispatched: reply.dispatched });
       throw error;
     }
     return reply;
@@ -56,7 +56,7 @@ export class LiveTabWebAdapter implements WebAIAdapter {
   async submit(requestId: string): Promise<void> {
     try { await this.send({ type: "WEB_LIVE_SUBMIT", requestId }); }
     catch (error) {
-      if (error instanceof Error && !(error as Error & { dispatched?: boolean }).dispatched) throw new RequestNotDispatchedError(error.message);
+      if (error instanceof Error && (error as Error & { dispatched?: boolean }).dispatched === false) throw new RequestNotDispatchedError(error.message);
       throw error;
     }
   }
@@ -82,8 +82,8 @@ export class LiveTabWebAdapter implements WebAIAdapter {
     await this.send({ type: "WEB_LIVE_NEW_CONVERSATION" });
   }
 
-  async cleanup(): Promise<void> {
-    await this.send({ type: "WEB_LIVE_CLEANUP" }).catch(() => undefined);
+  async cleanup(requestId?: string): Promise<void> {
+    await this.send({ type: "WEB_LIVE_CLEANUP", requestId }).catch(() => undefined);
   }
 }
 

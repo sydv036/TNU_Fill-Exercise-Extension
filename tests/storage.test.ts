@@ -31,7 +31,8 @@ describe("persistent extension data", () => {
     await saveSettings({ ...DEFAULT_SETTINGS, model: "legacy", provider: "chatgpt_manual" });
     expect(await getApiKey()).toBe("secret");
     expect((await getState()).settings).toMatchObject({ provider: "chatgpt_manual", model: "legacy" });
-    expect(migrateSettings({ schemaVersion: 3, model: "old" })).toMatchObject({ schemaVersion: 12, model: "old", provider: "gemini_api", webTimeoutMs: 300_000, scormEnabled: false, practiceFullScoreEnabled: false, practiceAutoSubmit: false, practiceCollectCacheWhenFull: false, practiceMaxAttempts: 5, webAutoRetryCount: 2 });
+    expect(migrateSettings({ schemaVersion: 3, model: "old", webAutoRetryCount: 5 })).toMatchObject({ schemaVersion: 12, model: "old", provider: "gemini_api", webTimeoutMs: 300_000, scormEnabled: false, practiceFullScoreEnabled: false, practiceAutoSubmit: false, practiceCollectCacheWhenFull: false, practiceMaxAttempts: 5 });
+    expect(migrateSettings({ webAutoRetryCount: 0 })).not.toHaveProperty("webAutoRetryCount");
     expect(migrateSettings({ schemaVersion: 4, provider: "claude_manual", model: "old", manualPrompt: "giữ prompt" })).toMatchObject({ schemaVersion: 12, provider: "claude_manual", model: "old", manualPrompt: "giữ prompt", selectionRevision: "legacy", webTimeoutMs: 300_000, scormPlaybackRate: 8 });
     expect(migrateSettings({ webTimeoutMs: 10_000 })).toMatchObject({ webTimeoutMs: 30_000 });
     expect(migrateSettings({ webTimeoutMs: 2_000_000 })).toMatchObject({ webTimeoutMs: 1_800_000 });
@@ -40,6 +41,14 @@ describe("persistent extension data", () => {
     expect(migrateSettings({ provider: "deepseek_web" })).toMatchObject({ provider: "deepseek_web" });
     await deleteApiKey();
     expect(await getApiKey()).toBe("");
+  });
+  it.each([10, 15, 20, 30, 40, 50])("preserves the selected %sx SCORM rate in storage", async (rate) => {
+    await saveSettings({ ...DEFAULT_SETTINGS, scormPlaybackRate: rate });
+    expect((await getState()).settings.scormPlaybackRate).toBe(rate);
+  });
+
+  it("falls back to the default SCORM rate for an unsupported setting", () => {
+    expect(migrateSettings({ scormPlaybackRate: 25 }).scormPlaybackRate).toBe(DEFAULT_SETTINGS.scormPlaybackRate);
   });
   it("saves and updates session independently from local data", async () => {
     const run = { id: "run", status: "preparing", target, updatedAt: "old" } as RunSession;

@@ -101,7 +101,6 @@ export interface PracticeAutomationState {
   collectCacheWhenFull: boolean;
   maxAttempts: number;
   attemptNumber: number;
-  webRetryCount: number;
   scoreHistory: QuizScore[];
   submitPhase: "idle" | "ready" | "submitting" | "submitted" | "reviewing";
 }
@@ -217,7 +216,10 @@ export interface RunSession {
   conversationIdentity?: string;
   webFixture?: boolean;
   webCompletedCount?: number;
+  webNewChatRequired?: boolean;
   webUnknownRequestId?: string;
+  /** UI-only snapshot of the current Web retry; scoped to the active request/epoch. */
+  webRetryProgress?: { requestId: string; executionEpoch: string; attempt: number; retryAt: number; reason: string };
   webCompletedResponse?: { question: QuestionSnapshot; decision: AnswerDecision };
   activeExecution?: {
     requestId: string;
@@ -252,12 +254,18 @@ export interface RunSession {
   memorySourceQuizKeys: string[];
   reviewEveryAnswer: boolean;
   knowledgeMaterialIds: string[];
-  practiceBatch?: { targets: QuizTarget[]; currentIndex: number };
+  practiceBatch?: { targets: QuizTarget[]; currentIndex: number; courseContexts?: PracticeBatchCourseContext[] };
   practiceAutomation?: PracticeAutomationState;
   pendingDecision?: PendingDecision;
   currentQuestionSnapshot?: QuestionSnapshot;
   message: string;
   error?: string;
+}
+
+export interface PracticeBatchCourseContext {
+  courseId: string;
+  memorySourceQuizKeys: string[];
+  knowledgeMaterialIds: string[];
 }
 
 export interface RunUsage {
@@ -323,7 +331,6 @@ export interface AppSettings {
   practiceAutoSubmit: boolean;
   practiceCollectCacheWhenFull: boolean;
   practiceMaxAttempts: number;
-  webAutoRetryCount: number;
   practiceKeywords: string[];
   gradedKeywords: string[];
   notificationsEnabled: boolean;
@@ -346,6 +353,7 @@ export interface ScormStatus {
   enabled: boolean;
   state: "idle" | "playing" | "paused" | "waiting" | "waiting_next" | "interaction" | "completed" | "error";
   playbackRate: number;
+  timelineRate?: number;
   mediaKind?: "audio" | "video";
   currentTime?: number;
   duration?: number;
@@ -443,6 +451,7 @@ export type RuntimeMessage =
   | { type: "CONFIRM_VERIFICATION"; choice: "primary" | "verifier" }
   | { type: "SHOW_VERIFICATION"; questionId: string; selectedOptionIds: string[]; executionEpoch?: string }
   | { type: "ANSWER_QUESTION"; runId: string; executionEpoch: string; question: QuestionSnapshot }
+  | { type: "SKIP_COMPLETED_PRACTICE"; runId: string; executionEpoch: string; score: QuizScore }
   | { type: "SAVE_REVIEW_ANSWERS"; runId?: string; executionEpoch?: string; target: QuizTarget; entries: AnswerMemoryEntry[]; sourceUrl: string; reviewComplete: boolean; score?: QuizScore }
   | { type: "CLEAR_ANSWER_MEMORY" }
   | { type: "CLEAR_ALL_DATA" }

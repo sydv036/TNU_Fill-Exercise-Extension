@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { KnowledgeChunk, QuestionSnapshot } from "../src/types";
-import { buildWebRequestPrompt, ConfirmedWebCancellationError, createVerifiedConversation, executeWebRequest, parseWebAnswer, RequestNotDispatchedError, UnknownWebOutcomeError, type AIRequest, type AIResponse, type ProviderStatus, type WebAIAdapter } from "../src/web-adapter";
+import { buildWebRequestPrompt, classifyWebFailure, ConfirmedWebCancellationError, createVerifiedConversation, executeWebRequest, parseWebAnswer, planWebRetry, waitForWebRetry, WebAnswerError, RequestNotDispatchedError, UnknownWebOutcomeError, type AIRequest, type AIResponse, type ProviderStatus, type WebAIAdapter } from "../src/web-adapter";
 
 const question: QuestionSnapshot = {
   id: "q-7", number: "7", type: "single", prompt: "Which answer?", images: [],
@@ -132,7 +132,7 @@ describe("WebAIAdapter correlation and completion contract", () => {
     expect(adapter.submit).not.toHaveBeenCalled();
   });
 
-  it("maps a post-submit timeout/cancellation to unknown outcome and does not retry", async () => {
+  it("maps a post-submit timeout to unknown outcome for the caller to recover", async () => {
     const adapter = new FixtureAdapter();
     adapter.waitForResponse.mockRejectedValue(new Error("timeout"));
     await expect(executeWebRequest(adapter, request, new AbortController().signal)).rejects.toBeInstanceOf(UnknownWebOutcomeError);
@@ -140,6 +140,18 @@ describe("WebAIAdapter correlation and completion contract", () => {
     expect(adapter.cleanup).toHaveBeenCalledOnce();
   });
 
+  it("expires a bridge promise that never resolves and cleans up its request", async () => {
+    const adapter = new FixtureAdapter();
+    adapter.waitForResponse.mockImplementation(() => new Promise<AIResponse>(() => {}));
+    vi.useFakeTimers();
+    try {
+      const pending = executeWebRequest(adapter, { ...request, timeoutMs: 30_000 }, new AbortController().signal);
+      const rejected = expect(pending).rejects.toBeInstanceOf(UnknownWebOutcomeError);
+      await vi.advanceTimersByTimeAsync(37_000);
+      await rejected;
+      expect(adapter.cleanup).toHaveBeenCalledWith(request.requestId);
+    } finally { vi.useRealTimers(); }
+  });
   it("cleans up after a preparation failure without submitting", async () => {
     const adapter = new FixtureAdapter();
     adapter.prepareInput.mockRejectedValue(new Error("input changed"));
@@ -153,6 +165,38 @@ describe("WebAIAdapter correlation and completion contract", () => {
     await expect(createVerifiedConversation(adapter)).resolves.toBe("conversation-2");
     adapter.createConversation.mockImplementation(async () => undefined);
     await expect(createVerifiedConversation(adapter)).rejects.toThrow(/could not be verified/);
+  });
+});
+
+describe("safe automatic Web recovery", () => {
+  it("extracts an answer within source wrappers, nested arrays, and JSON-encoded strings", () => {
+    const answer = { requestId: "r-1", questionId: "q-7", selectedOptionIds: ["option_1"], confidence: .9, reason: 'brace } and quote "', needsHumanReview: false };
+    for (const input of [JSON.stringify({ tree: [answer] }), JSON.stringify(JSON.stringify(answer)), 'Source\n' + JSON.stringify(answer) + '\nTree']) {
+      expect(parseWebAnswer(input, question, "r-1", .8)).toMatchObject(answer);
+    }
+  });
+  it("rejects conflicting JSON and malformed trees; prepares a fresh conversation", () => {
+    const answer = { requestId: "r-1", questionId: "q-7", selectedOptionIds: ["option_1"], confidence: .9, reason: "ok", needsHumanReview: false };
+    expect(() => parseWebAnswer(JSON.stringify([answer, {...answer, selectedOptionIds: ["option_0"]}]), question, "r-1", .8)).toThrow(/multiple/);
+    expect(() => parseWebAnswer("requestId: r-1\nselectedOptionIds: option_1", question, "r-1", .8)).toThrow(WebAnswerError);
+    expect(planWebRetry(new WebAnswerError("format", "invalid_response"), 0)).toMatchObject({ newConversation: true, delayMs: 1000 });
+  });
+  it("honors provider rate-limit cooldown without rotating accounts or chats", () => {
+    const failure = classifyWebFailure("Too many requests. Try again in 45 seconds.");
+    expect(planWebRetry(classifyWebFailure("Messages too frequent. Try again later."), 0)).toMatchObject({ newConversation: false, delayMs: 30000 });
+    expect(planWebRetry(classifyWebFailure("Requests are too frequent. Try again in 60 seconds."), 0)).toMatchObject({ newConversation: false, delayMs: 60000 });
+    expect(planWebRetry(failure, 0)).toMatchObject({ newConversation: false, delayMs: 45000 });
+    expect(planWebRetry(classifyWebFailure("Rate limit. Try again in 10 minutes."), 0)).toMatchObject({ newConversation: false, delayMs: 600000 });
+    expect(planWebRetry(classifyWebFailure("Daily quota exhausted. Upgrade your plan."), 0)).toBeUndefined();
+    expect(planWebRetry(failure, 1000)).toMatchObject({ newConversation: false, delayMs: 120000 });
+    expect(planWebRetry(new WebAnswerError("format", "invalid_response"), 1000)).toMatchObject({ newConversation: true, delayMs: 8000 });
+  });
+  it("plans a fresh chat for unknown delivery and supports cancelling cooldown", async () => {
+    expect(planWebRetry(new UnknownWebOutcomeError("unknown", "r-1"), 0)).toMatchObject({ newConversation: true, delayMs: 1000 });
+    const controller = new AbortController();
+    const waiting = waitForWebRetry(30000, controller.signal);
+    controller.abort();
+    await expect(waiting).rejects.toMatchObject({ name: "AbortError" });
   });
 });
 

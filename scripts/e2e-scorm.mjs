@@ -37,13 +37,49 @@ try {
   await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
   await panel.locator("nav").getByRole("button", { name: /Bài giảng/ }).click();
   await panel.getByLabel("Tốc độ phát").selectOption("8");
-  await panel.getByRole("button", { name: /Bật tăng tốc/ }).click();
+  await panel.evaluate(() => {
+    const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = (...args) => {
+      if (args[0]?.type === "SCORM_CONTROL") return new Promise((resolve, reject) => {
+        window.__releaseScormControl = () => { chrome.runtime.sendMessage = send; Promise.resolve(send(...args)).then(resolve, reject); };
+      });
+      return send(...args);
+    };
+  });
+  await panel.locator('.lecture-actions button.primary').click();
+  await panel.locator('.lecture-status.setting-up .lecture-spinner').waitFor({ state: 'visible' });
+  if (!await panel.locator('.lecture-actions button.primary').isDisabled()) throw new Error('Apply button remains enabled during setup.');
+  if (!await panel.locator('.lecture-actions button.stop').isDisabled()) throw new Error('Stop button remains enabled during setup.');
+  await panel.evaluate(() => window.__releaseScormControl());
+  await panel.locator('.lecture-status.setting-up').waitFor({ state: 'hidden' });
+  await panel.locator('.lecture-status.paused').waitFor({ state: 'visible' });
   await frame.locator("#lesson-audio").waitFor({ state: "attached" });
   await tnu.waitForFunction(() => {
     const audio = document.querySelector("#scorm_object")?.contentDocument?.querySelector("#lesson-audio");
     return audio?.playbackRate === 8 && audio?.defaultPlaybackRate === 8;
   });
   await tnu.waitForFunction(() => document.querySelector("#scorm_object")?.contentDocument?.documentElement?.getAttribute("data-tnu-scorm-clock-applied") === "8");
+  for (const [requested, effective] of [[10, 10], [15, 15], [20, 16], [30, 16], [40, 16], [50, 16], [8, 8]]) {
+    await panel.locator('select').filter({ has: panel.locator('option[value="50"]') }).selectOption(String(requested));
+    await panel.locator('.lecture-actions button.primary').click();
+    await tnu.waitForFunction(({ requested, effective }) => {
+      const doc = document.querySelector("#scorm_object")?.contentDocument;
+      const audio = doc?.querySelector("#lesson-audio");
+      return audio?.playbackRate === effective && audio?.defaultPlaybackRate === effective && doc.documentElement.getAttribute("data-tnu-scorm-clock-applied") === String(requested);
+    }, { requested, effective }).catch(async (error) => { console.error(`Rate ${requested} expected ${effective}:`, await panel.locator('.lecture-status').innerText(), await panel.locator('.lecture-actions').innerText(), await frame.locator('#lesson-audio').evaluate(audio => [audio.playbackRate, audio.defaultPlaybackRate, audio.ownerDocument.documentElement.getAttribute("data-tnu-scorm-clock-applied")])); throw error; });
+    await panel.locator('.lecture-status.setting-up').waitFor({ state: 'hidden' });
+    await panel.locator('.lecture-status').getByText(new RegExp('Timeline ' + requested + '\u00d7')).first().waitFor({ state: 'visible' });
+    if (requested >= 30) {
+      const before = await frame.locator('body').evaluate(() => ({ elapsed: performance.now(), ticks: window.__timelineTicks }));
+      const realStart = performance.now();
+      await tnu.waitForTimeout(400);
+      const after = await frame.locator('body').evaluate(() => ({ elapsed: performance.now(), ticks: window.__timelineTicks }));
+      const realElapsed = performance.now() - realStart;
+      const ratio = (after.elapsed - before.elapsed) / realElapsed;
+      if (ratio < requested * .75 || ratio > requested * 1.25) throw new Error(`Timeline ${requested}x measured ${ratio.toFixed(1)}x.`);
+      if (after.ticks - before.ticks < Math.floor(requested * .2)) throw new Error(`Timeline timers did not accelerate at ${requested}x.`);
+    }
+  }
   const beforeTicks = await frame.locator("body").evaluate(() => window.__timelineTicks);
   await tnu.waitForTimeout(650);
   const acceleratedTicks = (await frame.locator("body").evaluate(() => window.__timelineTicks)) - beforeTicks;

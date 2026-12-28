@@ -32,7 +32,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   practiceAutoSubmit: false,
   practiceCollectCacheWhenFull: false,
   practiceMaxAttempts: 5,
-  webAutoRetryCount: 2,
   practiceKeywords: ["luyện tập", "ôn tập", "không tính điểm"],
   gradedKeywords: ["kiểm tra", "thi"],
   notificationsEnabled: true,
